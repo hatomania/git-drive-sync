@@ -1,0 +1,2868 @@
+#!/usr/bin/env python3
+"""Synchronize a local Git repository to an rclone destination.
+
+One-way mirror synchronization that respects Git ignore rules, includes the
+entire .git directory, and never modifies the local source repository.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import unicodedata
+from typing import NoReturn
+import zlib
+
+VERSION = "0.1.0"
+
+EXIT_OK = 0
+EXIT_SYNC_ERROR = 1
+EXIT_USAGE_ERROR = 2
+EXIT_MISSING_DEP = 3
+EXIT_VALIDATION_ERROR = 4
+EXIT_CANCELLED = 130
+
+REMOTE_PATTERN = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.-]*):(.*)$")
+# In v0.1.0, remote destinations are strictly restricted to Google Drive ("drive")
+# because backends that accept arbitrary hosts/endpoints/wrappers (e.g. sftp, ftp,
+# webdav, union, alias, local, combine, crypt) can indirectly point back to the
+# local source repository. Direct local directories remain allowed for isolated tests.
+ALLOWED_REMOTE_TYPES = frozenset({"drive"})
+ALLOWED_RCLONE_ENV_VARS = frozenset(
+    {
+        "RCLONE_CONFIG",
+        "RCLONE_CONFIG_PASS",
+        "RCLONE_PASSWORD_COMMAND",
+    }
+)
+GIT_OVERRIDE_ENV_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_COMMON_DIR",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_SUPER_PREFIX",
+)
+# Hashes we can verify locally with Python stdlib (hashlib / zlib).
+VERIFIABLE_HASHES = ("md5", "sha1", "sha256", "crc32")
+EXPECTED_HASH_LENGTHS = {
+    "md5": 32,
+    "sha1": 40,
+    "sha256": 64,
+    "crc32": 8,
+}
+HEX_DIGEST_RE = re.compile(r"^[0-9a-f]+$")
+MOUNTINFO_OCTAL_RE = re.compile(r"\\([0-7]{3})")
+ESSENTIAL_GIT_DIRS = (
+    ".git/objects",
+    ".git/objects/info",
+    ".git/objects/pack",
+    ".git/refs",
+    ".git/refs/heads",
+    ".git/refs/tags",
+)
+SECRET_LINE_PATTERN = re.compile(
+    r"(?i)(token|secret|password|client_secret|authorization|bearer|api[_-]?key)"
+)
+GOOGLE_SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
+GOOGLE_FOLDER_MIME = "application/vnd.google-apps.folder"
+GOOGLE_NATIVE_MIME_PREFIX = "application/vnd.google-apps."
+
+
+class SyncError(Exception):
+    """Raised when validation, snapshot creation, or sync fails."""
+
+    def __init__(self, message: str, exit_code: int = EXIT_VALIDATION_ERROR) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+@dataclass(frozen=True)
+class MountEntry:
+    """Parsed entry from Linux /proc/self/mountinfo."""
+
+    mount_id: int
+    parent_id: int
+    major_minor: str
+    root: str
+    mount_point: Path
+    fs_type: str
+
+
+@dataclass(frozen=True)
+class Destination:
+    """Validated destination specification."""
+
+    raw: str
+    is_remote: bool
+    remote_name: str = ""
+    remote_path: str = ""
+    local_path: Path | None = None
+
+    @property
+    def rclone_target(self) -> str:
+        """Return the destination argument passed to rclone."""
+        if self.is_remote:
+            return f"{self.remote_name}:{self.remote_path}"
+        assert self.local_path is not None
+        return str(self.local_path)
+
+
+@dataclass(frozen=True)
+class BackendInfo:
+    """Subset of rclone backend features used for safety and checksum checks."""
+
+    name: str
+    root: str
+    string: str
+    hashes: frozenset[str]
+    case_insensitive: bool
+    duplicate_files: bool
+
+
+@dataclass(frozen=True)
+class DestinationIdentity:
+    """Snapshot of destination identity captured before preview and re-checked after approval."""
+
+    is_remote: bool
+    remote_name: str = ""
+    remote_type: str = ""
+    backend_name: str = ""
+    backend_root: str = ""
+    backend_string: str = ""
+    backend_hashes: tuple[str, ...] = ()
+    remote_ancestor_chain: tuple[tuple[str, str], ...] = ()
+    remote_target_exists: bool = False
+    local_expanded: str = ""
+    local_resolved: str = ""
+    local_existed: bool = False
+    local_dev_ino: tuple[int, int] | None = None
+    parent_dev_ino: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
+class DestinationObjects:
+    """Structured listing of existing files and directories at the destination."""
+
+    files: dict[str, str]
+    dirs: set[str]
+    exists: bool = True
+    file_ids: dict[str, str] = field(default_factory=dict)
+    dir_ids: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class SnapshotManifest:
+    """Verified snapshot manifest in canonical rclone path representation."""
+
+    files: dict[str, str]
+    dirs: set[str]
+    essential_dirs: frozenset[str]
+
+
+@dataclass
+class SyncPreview:
+    """Summary of changes reported by rclone --dry-run."""
+
+    parsed: bool = False
+    has_unrecognized: bool = False
+    new_files: int | None = None
+    updated_files: int | None = None
+    deleted_files: int | None = None
+    deleted_dirs: int | None = None
+    deleted_paths: list[str] = field(default_factory=list)
+    deleted_dir_paths: list[str] = field(default_factory=list)
+    raw_lines: list[str] = field(default_factory=list)
+
+
+def sanitize_error_text(text: str) -> str:
+    """Redact lines that may contain credentials or tokens."""
+    cleaned: list[str] = []
+    for line in text.splitlines():
+        if SECRET_LINE_PATTERN.search(line):
+            cleaned.append("[redacted line containing potential credential]")
+        else:
+            cleaned.append(line)
+    return "\n".join(cleaned).strip()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Create the command-line argument parser."""
+    epilog = """\
+synchronization rules:
+  - Include tracked and non-ignored untracked files.
+  - Include the entire .git directory (including essential empty directories).
+  - Exclude ignored untracked files.
+  - Restore missing destination files.
+  - Overwrite modified destination files.
+  - Delete files and empty directories that exist only at the destination.
+  - Never modify the source repository.
+
+examples:
+  git-drive-sync . gdrive:Development/FoodDeliveryLog
+  git-drive-sync ~/Projects/MyApp gdrive:Projects/MyApp
+  git-drive-sync --dry-run . gdrive:Projects/MyApp
+  git-drive-sync -n -v . gdrive:Projects/MyApp
+
+requirements:
+  Python 3.10+, Git, rclone
+
+supported remotes (v0.1.0):
+  Google Drive (rclone backend type "drive") and safe local directories for testing.
+
+warning:
+  Destination-only files and directories will be deleted.
+  Use a dedicated destination directory.
+  Use --dry-run to preview changes before syncing.
+  Ensure the repository contains no sensitive data.
+"""
+    parser = argparse.ArgumentParser(
+        prog="git-drive-sync",
+        description=(
+            "Synchronize a local Git repository to an rclone destination "
+            "using one-way mirror synchronization.\n\n"
+            "The local repository is always the source of truth.\n"
+            "Git ignore rules are respected, and the .git directory "
+            "is included in synchronization."
+        ),
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "source",
+        metavar="SOURCE",
+        help="Local Git repository root path.",
+    )
+    parser.add_argument(
+        "destination",
+        metavar="DESTINATION",
+        help="Destination path in rclone format (Google Drive remote) or safe local directory.",
+    )
+    parser.add_argument(
+        "-n",
+        "--dry-run",
+        action="store_true",
+        help="Preview changes without modifying the destination.",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Enable verbose output.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"git-drive-sync {VERSION}",
+        help="Show the program version and exit.",
+    )
+    return parser
+
+
+def check_dependencies() -> tuple[str, str]:
+    """Ensure git and rclone are available in PATH."""
+    git_bin = shutil.which("git")
+    rclone_bin = shutil.which("rclone")
+
+    if git_bin is None:
+        raise SyncError(
+            "Error: git is not installed or not found in PATH.\n"
+            "Please install Git before running this command.\n"
+            "On Arch Linux / CachyOS:\n"
+            "  sudo pacman -S git\n"
+            "Synchronization aborted.",
+            EXIT_MISSING_DEP,
+        )
+
+    if rclone_bin is None:
+        raise SyncError(
+            "Error: rclone is not installed or not found in PATH.\n"
+            "Please install rclone before running this command.\n"
+            "On Arch Linux / CachyOS:\n"
+            "  sudo pacman -S rclone\n"
+            "Installation guide:\n"
+            "  https://rclone.org/install/\n"
+            "Synchronization aborted.",
+            EXIT_MISSING_DEP,
+        )
+
+    return git_bin, rclone_bin
+
+
+def build_git_env() -> dict[str, str]:
+    """Return an environment dict that prevents Git repository redirection."""
+    env = os.environ.copy()
+    for var in GIT_OVERRIDE_ENV_VARS:
+        env.pop(var, None)
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    return env
+
+
+def validate_rclone_env() -> None:
+    """Reject unsupported RCLONE_* environment variables that alter sync behavior."""
+    disallowed = sorted(
+        key
+        for key in os.environ
+        if key.startswith("RCLONE_") and key not in ALLOWED_RCLONE_ENV_VARS
+    )
+    if disallowed:
+        names = ", ".join(disallowed)
+        raise SyncError(
+            "Error: Unsupported RCLONE_* environment variable(s) detected: "
+            f"{names}.\n"
+            "These variables can alter filtering, checksum comparison, deletion, "
+            "or backend configuration and cannot be safely verified.\n"
+            "Unset them before running git-drive-sync (only RCLONE_CONFIG, "
+            "RCLONE_CONFIG_PASS, and RCLONE_PASSWORD_COMMAND are permitted).\n"
+            "Synchronization aborted.",
+            EXIT_VALIDATION_ERROR,
+        )
+
+
+def build_rclone_env() -> dict[str, str]:
+    """Return a clean environment dict for rclone subprocess calls."""
+    validate_rclone_env()
+    return os.environ.copy()
+
+
+def rclone_sync_flags() -> list[str]:
+    """Shared comparison, transfer, and deletion flags for preview and real sync."""
+    return [
+        "--checksum",
+        "--delete-after",
+        "--create-empty-src-dirs",
+    ]
+
+
+REQUIRED_DRIVE_SAFETY_FLAGS: tuple[str, ...] = (
+    "--drive-use-trash",
+    "--drive-skip-shortcuts",
+    "--drive-skip-dangling-shortcuts",
+    "--drive-skip-gdocs",
+    "--drive-show-all-gdocs",
+    "--drive-trashed-only",
+    "--drive-shared-with-me",
+    "--drive-auth-owner-only",
+    "--drive-starred-only",
+    "--drive-import-formats",
+    "--drive-allow-import-name-change",
+)
+
+
+def rclone_drive_safety_flags(dest: Destination) -> list[str]:
+    """Explicit Google Drive flags to prevent rclone.conf overrides from weakening safety.
+
+    These flags force trash-based deletion (never permanent delete), prevent silently
+    hiding shortcuts, non-owned/unstarred items, or non-exportable Google Workspace
+    documents, prevent Google Docs import conversion, and avoid virtual Trash or
+    Shared-with-me views without reading or modifying rclone.conf.
+    """
+    if not dest.is_remote:
+        return []
+    return [
+        "--drive-use-trash=true",
+        "--drive-skip-shortcuts=false",
+        "--drive-skip-dangling-shortcuts=false",
+        "--drive-skip-gdocs=false",
+        "--drive-show-all-gdocs=true",
+        "--drive-trashed-only=false",
+        "--drive-shared-with-me=false",
+        "--drive-auth-owner-only=false",
+        "--drive-starred-only=false",
+        "--drive-import-formats=",
+        "--drive-allow-import-name-change=false",
+    ]
+
+
+def verify_rclone_drive_flag_support(rclone_bin: str) -> None:
+    """Verify the installed rclone binary supports all required Google Drive safety flags.
+
+    Uses `rclone help backend drive` without reading or modifying rclone.conf.
+    Older rclone builds that lack `--drive-show-all-gdocs` (or other required visibility
+    flags) are rejected for Google Drive destinations while still remaining usable for
+    isolated local-directory testing.
+    """
+    res = run_rclone(rclone_bin, ["help", "backend", "drive"])
+    if res.returncode != 0:
+        err = sanitize_error_text(res.stderr or res.stdout)
+        raise SyncError(
+            "Error: Unable to inspect rclone Google Drive backend flag support.\n"
+            f"Details: {err or 'unknown error'}\n"
+            "Synchronization aborted.",
+            EXIT_VALIDATION_ERROR,
+        )
+    help_text = res.stdout or ""
+    missing = [flag for flag in REQUIRED_DRIVE_SAFETY_FLAGS if flag not in help_text]
+    if missing:
+        missing_str = ", ".join(missing)
+        raise SyncError(
+            "Error: The installed rclone binary does not support required Google Drive safety "
+            f"flag(s): {missing_str}.\n"
+            "In particular, '--drive-show-all-gdocs' is required so non-exportable native "
+            "Google Workspace documents are visible during safety inspection.\n"
+            "Upgrade rclone to a build that supports these flags before syncing to Google Drive.\n"
+            "Synchronization aborted.",
+            EXIT_VALIDATION_ERROR,
+        )
+
+
+def run_git(
+    git_bin: str,
+    source: Path,
+    args: list[str],
+    *,
+    binary: bool = False,
+) -> subprocess.CompletedProcess[bytes] | subprocess.CompletedProcess[str]:
+    """Run a read-only Git command against source without optional locks."""
+    cmd = [git_bin, "--no-optional-locks", "-C", str(source), *args]
+    return subprocess.run(
+        cmd,
+        env=build_git_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=not binary,
+        check=False,
+    )
+
+
+def run_rclone(
+    rclone_bin: str,
+    args: list[str],
+    *,
+    timeout: int | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run an rclone command without shell execution using a validated environment."""
+    cmd = [rclone_bin, *args]
+    return subprocess.run(
+        cmd,
+        env=build_rclone_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+        timeout=timeout,
+    )
+
+
+def unescape_mountinfo_field(raw: str) -> str:
+    """Decode octal escape sequences used in Linux /proc/self/mountinfo."""
+    return MOUNTINFO_OCTAL_RE.sub(lambda m: chr(int(m.group(1), 8)), raw)
+
+
+def parse_mountinfo(text: str) -> list[MountEntry]:
+    """Parse Linux /proc/self/mountinfo content into MountEntry records."""
+    entries: list[MountEntry] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        sep = line.find(" - ")
+        if sep == -1:
+            continue
+        left = line[:sep].split(" ")
+        right = line[sep + 3 :].split(" ")
+        if len(left) < 6 or len(right) < 1:
+            continue
+        try:
+            mount_id = int(left[0])
+            parent_id = int(left[1])
+        except ValueError:
+            continue
+        major_minor = left[2]
+        root = unescape_mountinfo_field(left[3])
+        mount_point = Path(unescape_mountinfo_field(left[4]))
+        fs_type = unescape_mountinfo_field(right[0])
+        entries.append(
+            MountEntry(
+                mount_id=mount_id,
+                parent_id=parent_id,
+                major_minor=major_minor,
+                root=root,
+                mount_point=mount_point,
+                fs_type=fs_type,
+            )
+        )
+    return entries
+
+
+def read_mountinfo() -> list[MountEntry] | None:
+    """Read /proc/self/mountinfo without privilege escalation when available."""
+    mountinfo_path = Path("/proc/self/mountinfo")
+    if not mountinfo_path.exists():
+        return None
+    try:
+        text = mountinfo_path.read_text(encoding="utf-8", errors="surrogateescape")
+    except OSError:
+        return None
+    return parse_mountinfo(text)
+
+
+def is_relative_to(path: Path, other: Path) -> bool:
+    """Return True if path is equal to or inside other."""
+    try:
+        path.relative_to(other)
+        return True
+    except ValueError:
+        return False
+
+
+def find_owning_mount(path: Path, mounts: list[MountEntry]) -> MountEntry | None:
+    """Return the active mount entry covering path (longest mount_point prefix, last stacked)."""
+    best: MountEntry | None = None
+    best_depth = -1
+    for entry in mounts:
+        if is_relative_to(path, entry.mount_point):
+            depth = len(entry.mount_point.parts)
+            if depth >= best_depth:
+                best = entry
+                best_depth = depth
+    return best
+
+
+def resolve_fs_root_path(path: Path, mount: MountEntry) -> tuple[str, Path]:
+    """Resolve path to its underlying (major:minor, filesystem-root-relative Path)."""
+    rel = path.relative_to(mount.mount_point)
+    root_path = Path(mount.root if mount.root.startswith("/") else f"/{mount.root}")
+    underlying = Path(os.path.normpath(str(root_path / rel)))
+    return mount.major_minor, underlying
+
+
+def validate_source_mounts(source_path: Path, mounts: list[MountEntry] | None) -> None:
+    """Reject mount points or bind mounts nested inside the source repository."""
+    if not mounts:
+        return
+    for entry in mounts:
+        if entry.mount_point != source_path and is_relative_to(entry.mount_point, source_path):
+            raise SyncError(
+                f"Error: Mount or bind mount detected inside source repository: {entry.mount_point}\n"
+                "Refusing to sync because mounted subtrees can reference external data "
+                "or create unsafe overlaps.\n"
+                "Synchronization aborted.",
+                EXIT_VALIDATION_ERROR,
+            )
+
+
+def validate_local_mount_isolation(
+    source_path: Path,
+    dest_path: Path,
+    mounts: list[MountEntry] | None,
+) -> None:
+    """Reject nested mounts in destination and bind-mount overlaps with source."""
+    if not mounts:
+        return
+
+    for entry in mounts:
+        if entry.mount_point != dest_path and is_relative_to(entry.mount_point, dest_path):
+            raise SyncError(
+                f"Error: Mount or bind mount detected inside local destination: {entry.mount_point}\n"
+                "Refusing to sync to a destination containing mounted subtrees.\n"
+                "Synchronization aborted.",
+                EXIT_VALIDATION_ERROR,
+            )
+
+    src_mount = find_owning_mount(source_path, mounts)
+    dst_mount = find_owning_mount(dest_path, mounts)
+
+    if dst_mount is not None and dst_mount.mount_point == dest_path and dst_mount.root != "/":
+        raise SyncError(
+            f"Error: Local destination is a bind/subtree mount ({dest_path} -> {dst_mount.root}).\n"
+            "Refusing to sync because bind-mounted destinations can mirror back onto "
+            "the source repository or external paths.\n"
+            "Synchronization aborted.",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    if src_mount is not None and dst_mount is not None:
+        src_mm, src_fs = resolve_fs_root_path(source_path, src_mount)
+        dst_mm, dst_fs = resolve_fs_root_path(dest_path, dst_mount)
+        if src_mm == dst_mm and (is_relative_to(dst_fs, src_fs) or is_relative_to(src_fs, dst_fs)):
+            raise SyncError(
+                "Error: Local destination overlaps with the source repository on the "
+                f"underlying filesystem ({dst_fs} vs {src_fs}, possible bind mount).\n"
+                "Synchronization aborted.",
+                EXIT_VALIDATION_ERROR,
+            )
+
+
+def validate_source(git_bin: str, source_arg: str) -> Path:
+    """Validate that SOURCE is a supported, non-bare Git repository root."""
+    if not source_arg or "\x00" in source_arg:
+        raise SyncError("Error: Invalid source path.", EXIT_VALIDATION_ERROR)
+
+    expanded = os.path.expanduser(source_arg)
+    raw_path = Path(expanded)
+    if not raw_path.exists():
+        raise SyncError(
+            f"Error: Source path does not exist: {source_arg}",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    try:
+        st = os.lstat(raw_path)
+    except OSError as exc:
+        raise SyncError(
+            f"Error: Cannot inspect source path '{source_arg}': {exc}",
+            EXIT_VALIDATION_ERROR,
+        ) from exc
+
+    if stat.S_ISLNK(st.st_mode):
+        raise SyncError(
+            f"Error: Source path must not be a symlink: {source_arg}",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    if not stat.S_ISDIR(st.st_mode):
+        raise SyncError(
+            f"Error: Source path is not a directory: {source_arg}",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    source_path = raw_path.resolve(strict=True)
+    validate_source_mounts(source_path, read_mountinfo())
+
+    git_dir_candidate = source_path / ".git"
+    if not git_dir_candidate.exists():
+        raise SyncError(
+            f"Error: Source directory is not a Git repository root (.git missing): {source_path}",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    try:
+        git_st = os.lstat(git_dir_candidate)
+    except OSError as exc:
+        raise SyncError(
+            f"Error: Cannot inspect .git directory: {exc}",
+            EXIT_VALIDATION_ERROR,
+        ) from exc
+
+    if stat.S_ISLNK(git_st.st_mode):
+        raise SyncError(
+            "Error: Symbolic link .git directories are not supported.",
+            EXIT_VALIDATION_ERROR,
+        )
+    if not stat.S_ISDIR(git_st.st_mode):
+        raise SyncError(
+            "Error: Only standard .git directories are supported "
+            "(worktrees and submodules are unsupported).",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    bare_res = run_git(git_bin, source_path, ["rev-parse", "--is-bare-repository"])
+    if bare_res.returncode != 0:
+        err = sanitize_error_text(str(bare_res.stderr))
+        raise SyncError(
+            f"Error: Source is not a valid Git repository: {err or source_path}",
+            EXIT_VALIDATION_ERROR,
+        )
+    if str(bare_res.stdout).strip() != "false":
+        raise SyncError(
+            "Error: Bare Git repositories are not supported.",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    wt_res = run_git(git_bin, source_path, ["rev-parse", "--is-inside-work-tree"])
+    if wt_res.returncode != 0 or str(wt_res.stdout).strip() != "true":
+        raise SyncError(
+            "Error: Source is not inside a standard Git working tree.",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    top_res = run_git(git_bin, source_path, ["rev-parse", "--show-toplevel"])
+    if top_res.returncode != 0:
+        raise SyncError(
+            "Error: Unable to determine Git repository root.",
+            EXIT_VALIDATION_ERROR,
+        )
+    toplevel = Path(str(top_res.stdout).strip()).resolve(strict=True)
+    if toplevel != source_path:
+        raise SyncError(
+            f"Error: Source must be the Git repository root.\n"
+            f"  Provided : {source_path}\n"
+            f"  Repo root: {toplevel}",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    for flag, label in (("--git-dir", "git-dir"), ("--git-common-dir", "git-common-dir")):
+        dir_res = run_git(git_bin, source_path, ["rev-parse", flag])
+        if dir_res.returncode != 0:
+            raise SyncError(
+                f"Error: Unable to verify Git {label}.",
+                EXIT_VALIDATION_ERROR,
+            )
+        resolved = Path(str(dir_res.stdout).strip())
+        if not resolved.is_absolute():
+            resolved = (source_path / resolved).resolve()
+        else:
+            resolved = resolved.resolve()
+        if resolved != git_dir_candidate:
+            raise SyncError(
+                f"Error: Redirected or linked Git {label} is not supported: {resolved}",
+                EXIT_VALIDATION_ERROR,
+            )
+
+    if (git_dir_candidate / "objects" / "info" / "alternates").exists():
+        raise SyncError(
+            "Error: External Git object stores (alternates) are not supported.",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    if (git_dir_candidate / "worktrees").exists():
+        raise SyncError(
+            "Error: Git worktrees are not supported.",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    if (git_dir_candidate / "modules").exists() or (source_path / ".gitmodules").exists():
+        raise SyncError(
+            "Error: Git submodules are not supported.",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    check_git_locks(git_dir_candidate)
+    return source_path
+
+
+def check_git_locks(git_dir: Path) -> None:
+    """Abort if any *.lock file exists inside the .git directory."""
+    for root, dirs, files in os.walk(git_dir, followlinks=False):
+        dirs.sort()
+        files.sort()
+        for name in files:
+            if name.endswith(".lock"):
+                rel = Path(root, name).relative_to(git_dir.parent)
+                raise SyncError(
+                    f"Error: Git lock file detected ({rel}). "
+                    "Wait for any active Git operation to finish and try again.",
+                    EXIT_VALIDATION_ERROR,
+                )
+
+
+def parse_destination(dest_arg: str) -> Destination:
+    """Parse and statically validate the destination string."""
+    if not dest_arg or not dest_arg.strip():
+        raise SyncError("Error: Destination path must not be empty.", EXIT_VALIDATION_ERROR)
+
+    if any(ch in dest_arg for ch in ("\x00", "\r", "\n")):
+        raise SyncError(
+            "Error: Destination path must not contain control characters.",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    if dest_arg.startswith(":"):
+        raise SyncError(
+            "Error: rclone connection-string destinations (starting with ':') "
+            "are not supported for safety reasons.",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    looks_local = (
+        dest_arg.startswith(("/", "./", "../", "~"))
+        or dest_arg == "."
+        or dest_arg == ".."
+    )
+
+    if not looks_local:
+        match = REMOTE_PATTERN.match(dest_arg)
+        if match:
+            remote_name, remote_path = match.group(1), match.group(2)
+            raw_segments = remote_path.strip().split("/")
+            if any(seg == ".." for seg in raw_segments):
+                raise SyncError(
+                    f"Error: Unsafe remote destination path (traversal rejected): {dest_arg}",
+                    EXIT_VALIDATION_ERROR,
+                )
+            segments = [seg for seg in raw_segments if seg and seg != "."]
+            if not segments:
+                raise SyncError(
+                    f"Error: Remote root directory is not allowed as destination: {dest_arg}\n"
+                    "Please specify a dedicated subdirectory (e.g., gdrive:Projects/MyApp).",
+                    EXIT_VALIDATION_ERROR,
+                )
+            clean_remote_path = "/".join(segments)
+            return Destination(
+                raw=dest_arg,
+                is_remote=True,
+                remote_name=remote_name,
+                remote_path=clean_remote_path,
+            )
+
+    if dest_arg.startswith("-"):
+        raise SyncError(
+            f"Error: Destination path must not start with '-': {dest_arg}",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    expanded = os.path.expanduser(dest_arg)
+    raw_local = Path(expanded)
+    if raw_local.exists() or os.path.lexists(raw_local):
+        try:
+            st = os.lstat(raw_local)
+        except OSError as exc:
+            raise SyncError(
+                f"Error: Cannot inspect local destination '{dest_arg}': {exc}",
+                EXIT_VALIDATION_ERROR,
+            ) from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise SyncError(
+                f"Error: Local destination must not be a symlink: {dest_arg}",
+                EXIT_VALIDATION_ERROR,
+            )
+        if not stat.S_ISDIR(st.st_mode):
+            raise SyncError(
+                f"Error: Local destination exists and is not a directory: {dest_arg}",
+                EXIT_VALIDATION_ERROR,
+            )
+
+    resolved_local = Path(os.path.realpath(expanded))
+    if resolved_local == Path(resolved_local.anchor):
+        raise SyncError(
+            f"Error: Filesystem root is not allowed as destination: {resolved_local}",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    return Destination(raw=dest_arg, is_remote=False, local_path=resolved_local)
+
+
+def validate_local_destination_overlap(source_path: Path, dest_path: Path) -> None:
+    """Reject local destinations equal to, inside, or enclosing the source."""
+    if dest_path == source_path:
+        raise SyncError(
+            "Error: Destination must not be the same as the source repository.",
+            EXIT_VALIDATION_ERROR,
+        )
+    if is_relative_to(dest_path, source_path):
+        raise SyncError(
+            "Error: Destination must not be inside the source repository.",
+            EXIT_VALIDATION_ERROR,
+        )
+    if is_relative_to(source_path, dest_path):
+        raise SyncError(
+            "Error: Destination must not be a parent directory of the source repository.",
+            EXIT_VALIDATION_ERROR,
+        )
+
+
+def collect_ancestor_dev_inos(path: Path) -> set[tuple[int, int]]:
+    """Return (st_dev, st_ino) for path and every ancestor up to filesystem root."""
+    identities: set[tuple[int, int]] = set()
+    cur = path
+    while True:
+        try:
+            st = os.stat(cur)
+            identities.add((st.st_dev, st.st_ino))
+        except OSError:
+            break
+        if cur == cur.parent:
+            break
+        cur = cur.parent
+    return identities
+
+
+def collect_subtree_dir_dev_inos(root_dir: Path) -> set[tuple[int, int]]:
+    """Return (st_dev, st_ino) for root_dir and every non-symlink directory beneath it."""
+    identities: set[tuple[int, int]] = set()
+    if not root_dir.exists():
+        return identities
+    try:
+        st0 = os.lstat(root_dir)
+        if stat.S_ISDIR(st0.st_mode) and not stat.S_ISLNK(st0.st_mode):
+            identities.add((st0.st_dev, st0.st_ino))
+    except OSError:
+        return identities
+
+    for cur, dirs, _files in os.walk(root_dir, followlinks=False):
+        cur_path = Path(cur)
+        for dname in list(dirs):
+            dpath = cur_path / dname
+            try:
+                dst = os.lstat(dpath)
+            except OSError:
+                continue
+            if stat.S_ISLNK(dst.st_mode):
+                dirs.remove(dname)
+                continue
+            if stat.S_ISDIR(dst.st_mode):
+                identities.add((dst.st_dev, dst.st_ino))
+    return identities
+
+
+def inspect_local_destination(
+    source_path: Path,
+    dest: Destination,
+) -> DestinationIdentity:
+    """Validate local destination path, ancestors, mounts, hard links, symlinks, and overlaps."""
+    assert dest.local_path is not None
+    expanded = os.path.abspath(os.path.expanduser(dest.raw))
+    raw_path = Path(expanded)
+
+    # Check every existing ancestor component along raw_path for symlinks.
+    probe = Path(raw_path.anchor)
+    for part in raw_path.parts[1:]:
+        probe = probe / part
+        if os.path.lexists(probe):
+            try:
+                st = os.lstat(probe)
+            except OSError as exc:
+                raise SyncError(
+                    f"Error: Cannot inspect local destination component '{probe}': {exc}",
+                    EXIT_VALIDATION_ERROR,
+                ) from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise SyncError(
+                    f"Error: Local destination path contains a symlink component: {probe}",
+                    EXIT_VALIDATION_ERROR,
+                )
+
+    resolved_local = Path(os.path.realpath(expanded))
+    if resolved_local == Path(resolved_local.anchor):
+        raise SyncError(
+            f"Error: Filesystem root is not allowed as destination: {resolved_local}",
+            EXIT_VALIDATION_ERROR,
+        )
+    validate_local_destination_overlap(source_path, resolved_local)
+
+    mounts = read_mountinfo()
+    validate_source_mounts(source_path, mounts)
+    validate_local_mount_isolation(source_path, resolved_local, mounts)
+
+    source_dev_inos = collect_ancestor_dev_inos(source_path) | collect_subtree_dir_dev_inos(source_path)
+    existed = os.path.lexists(raw_path)
+    local_dev_ino: tuple[int, int] | None = None
+    parent_dev_ino: tuple[int, int] | None = None
+
+    if raw_path.parent.exists():
+        pst = os.lstat(raw_path.parent)
+        parent_dev_ino = (pst.st_dev, pst.st_ino)
+
+    if existed:
+        st = os.lstat(raw_path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise SyncError(
+                f"Error: Local destination must be a real directory: {raw_path}",
+                EXIT_VALIDATION_ERROR,
+            )
+        local_dev_ino = (st.st_dev, st.st_ino)
+        if local_dev_ino in source_dev_inos:
+            raise SyncError(
+                "Error: Local destination shares device/inode with the source repository, "
+                "one of its subdirectories, or an ancestor directory (possible bind mount overlap).",
+                EXIT_VALIDATION_ERROR,
+            )
+
+        # Walk destination without following symlinks and reject hard links,
+        # symlinks, special files, or nested bind mounts referencing source.
+        for cur, dirs, files in os.walk(raw_path, followlinks=False):
+            dirs.sort()
+            files.sort()
+            cur_path = Path(cur)
+            for dname in dirs:
+                dpath = cur_path / dname
+                try:
+                    dst = os.lstat(dpath)
+                except OSError as exc:
+                    raise SyncError(
+                        f"Error: Cannot inspect destination directory '{dpath}': {exc}",
+                        EXIT_VALIDATION_ERROR,
+                    ) from exc
+                if stat.S_ISLNK(dst.st_mode):
+                    raise SyncError(
+                        f"Error: Destination contains a symlink directory: {dpath}",
+                        EXIT_VALIDATION_ERROR,
+                    )
+                if (dst.st_dev, dst.st_ino) in source_dev_inos:
+                    raise SyncError(
+                        f"Error: Destination directory overlaps with source inode: {dpath}",
+                        EXIT_VALIDATION_ERROR,
+                    )
+            for fname in files:
+                fpath = cur_path / fname
+                try:
+                    fst = os.lstat(fpath)
+                except OSError as exc:
+                    raise SyncError(
+                        f"Error: Cannot inspect destination file '{fpath}': {exc}",
+                        EXIT_VALIDATION_ERROR,
+                    ) from exc
+                if stat.S_ISLNK(fst.st_mode):
+                    raise SyncError(
+                        f"Error: Destination contains a symlink file: {fpath}",
+                        EXIT_VALIDATION_ERROR,
+                    )
+                if not stat.S_ISREG(fst.st_mode):
+                    raise SyncError(
+                        f"Error: Destination contains a special file: {fpath}",
+                        EXIT_VALIDATION_ERROR,
+                    )
+                if fst.st_nlink > 1:
+                    raise SyncError(
+                        f"Error: Destination contains a hard-linked file (link count {fst.st_nlink}): "
+                        f"{fpath}.\nRefusing to sync because modifying it could overwrite files "
+                        "outside the destination (including the source repository).",
+                        EXIT_VALIDATION_ERROR,
+                    )
+
+    return DestinationIdentity(
+        is_remote=False,
+        local_expanded=expanded,
+        local_resolved=str(resolved_local),
+        local_existed=existed,
+        local_dev_ino=local_dev_ino,
+        parent_dev_ino=parent_dev_ino,
+    )
+
+
+def select_safe_temp_parent(
+    source_path: Path,
+    dest: Destination,
+    mounts: list[MountEntry] | None = None,
+) -> Path:
+    """Select and validate a safe parent directory for the temporary snapshot BEFORE creating anything.
+
+    Never writes probe files into candidate directories (avoiding tempfile.gettempdir() side effects
+    when TMPDIR or tempfile.tempdir points inside source or destination).
+    """
+    if mounts is None:
+        mounts = read_mountinfo()
+
+    source_subtree_inos = collect_subtree_dir_dev_inos(source_path)
+    dest_subtree_inos = (
+        collect_subtree_dir_dev_inos(dest.local_path)
+        if (not dest.is_remote and dest.local_path is not None)
+        else set()
+    )
+    src_mount = find_owning_mount(source_path, mounts) if mounts else None
+    dst_mount = (
+        find_owning_mount(dest.local_path, mounts)
+        if (mounts and not dest.is_remote and dest.local_path is not None)
+        else None
+    )
+
+    def check_candidate(label: str, raw_dir: str, *, strict: bool) -> Path | None:
+        if not raw_dir or "\x00" in raw_dir:
+            if strict:
+                raise SyncError(
+                    f"Error: Invalid temporary directory setting ({label}).",
+                    EXIT_VALIDATION_ERROR,
+                )
+            return None
+        cand = Path(os.path.abspath(os.path.expanduser(raw_dir)))
+        try:
+            lst = os.lstat(cand)
+        except OSError as exc:
+            if strict:
+                raise SyncError(
+                    f"Error: Temporary directory ({label}='{raw_dir}') is inaccessible: {exc}",
+                    EXIT_VALIDATION_ERROR,
+                ) from exc
+            return None
+        if stat.S_ISLNK(lst.st_mode):
+            resolved = Path(os.path.realpath(cand))
+        else:
+            if not stat.S_ISDIR(lst.st_mode):
+                if strict:
+                    raise SyncError(
+                        f"Error: Temporary directory ({label}='{raw_dir}') is not a directory.",
+                        EXIT_VALIDATION_ERROR,
+                    )
+                return None
+            resolved = Path(os.path.realpath(cand))
+
+        try:
+            rst = os.stat(resolved)
+        except OSError as exc:
+            if strict:
+                raise SyncError(
+                    f"Error: Temporary directory ({label}='{raw_dir}') cannot be inspected: {exc}",
+                    EXIT_VALIDATION_ERROR,
+                ) from exc
+            return None
+
+        if not stat.S_ISDIR(rst.st_mode) or not os.access(resolved, os.W_OK | os.X_OK):
+            if strict:
+                raise SyncError(
+                    f"Error: Temporary directory ({label}='{raw_dir}') is not a writable directory.",
+                    EXIT_VALIDATION_ERROR,
+                )
+            return None
+
+        dev_ino = (rst.st_dev, rst.st_ino)
+        if is_relative_to(resolved, source_path) or dev_ino in source_subtree_inos:
+            if strict:
+                raise SyncError(
+                    f"Error: Temporary directory ({label}='{raw_dir}') overlaps with the source "
+                    "repository.\nRefusing to create a temporary snapshot inside the source repository.",
+                    EXIT_VALIDATION_ERROR,
+                )
+            return None
+
+        if not dest.is_remote and dest.local_path is not None:
+            if is_relative_to(resolved, dest.local_path) or dev_ino in dest_subtree_inos:
+                if strict:
+                    raise SyncError(
+                        f"Error: Temporary directory ({label}='{raw_dir}') overlaps with the "
+                        "local destination.\nRefusing to create a temporary snapshot inside the destination.",
+                        EXIT_VALIDATION_ERROR,
+                    )
+                return None
+
+        if mounts:
+            cand_mount = find_owning_mount(resolved, mounts)
+            if cand_mount is not None:
+                c_mm, c_fs = resolve_fs_root_path(resolved, cand_mount)
+                if src_mount is not None:
+                    s_mm, s_fs = resolve_fs_root_path(source_path, src_mount)
+                    if c_mm == s_mm and is_relative_to(c_fs, s_fs):
+                        if strict:
+                            raise SyncError(
+                                f"Error: Temporary directory ({label}='{raw_dir}') overlaps with "
+                                "the source repository via mount.",
+                                EXIT_VALIDATION_ERROR,
+                            )
+                        return None
+                if dst_mount is not None and dest.local_path is not None:
+                    d_mm, d_fs = resolve_fs_root_path(dest.local_path, dst_mount)
+                    if c_mm == d_mm and is_relative_to(c_fs, d_fs):
+                        if strict:
+                            raise SyncError(
+                                f"Error: Temporary directory ({label}='{raw_dir}') overlaps with "
+                                "the destination via mount.",
+                                EXIT_VALIDATION_ERROR,
+                            )
+                        return None
+
+        return resolved
+
+    # 1. Explicit Python tempfile.tempdir takes precedence if set.
+    if tempfile.tempdir is not None:
+        explicit = check_candidate("tempfile.tempdir", os.fsdecode(tempfile.tempdir), strict=True)
+        assert explicit is not None
+        return explicit
+
+    # 2. Explicit environment variables TMPDIR, TEMP, TMP.
+    for env_var in ("TMPDIR", "TEMP", "TMP"):
+        env_val = os.environ.get(env_var)
+        if env_val:
+            explicit = check_candidate(env_var, env_val, strict=True)
+            assert explicit is not None
+            return explicit
+
+    # 3. Standard system temporary directories.
+    for fallback in ("/tmp", "/var/tmp", "/usr/tmp"):
+        chosen = check_candidate("system default", fallback, strict=False)
+        if chosen is not None:
+            return chosen
+
+    raise SyncError(
+        "Error: Could not find a safe, writable temporary directory outside the source "
+        "repository and destination.\nSet TMPDIR to an isolated temporary directory and retry.",
+        EXIT_VALIDATION_ERROR,
+    )
+
+
+def list_rclone_remotes(rclone_bin: str) -> dict[str, str]:
+    """Return a mapping of remote names (without trailing colon) to backend types."""
+    res = run_rclone(rclone_bin, ["listremotes", "--long"])
+    if res.returncode != 0:
+        err = sanitize_error_text(res.stderr or res.stdout)
+        raise SyncError(
+            f"Error: Failed to list rclone remotes: {err}",
+            EXIT_VALIDATION_ERROR,
+        )
+    remotes: dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        raw_name = parts[0]
+        if raw_name.endswith(":"):
+            name = raw_name[:-1]
+            backend_type = parts[1].strip().lower() if len(parts) > 1 else "unknown"
+            remotes[name] = backend_type
+    return remotes
+
+
+def has_rclone_error_output(stderr: str) -> str | None:
+    """Return the first error/fatal line in rclone stderr, ignoring benign config notices."""
+    for raw_line in stderr.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "Config file " in line and line.endswith("not found - using defaults"):
+            continue
+        if (
+            " ERROR " in line
+            or " ERROR:" in line
+            or " CRITICAL " in line
+            or " FATAL " in line
+            or "Failed to " in line
+        ):
+            return sanitize_error_text(line)
+    return None
+
+
+def is_directory_not_found_error(returncode: int, stderr: str) -> bool:
+    """Return True only when rclone clearly reports that the target directory does not exist."""
+    lowered = stderr.lower()
+    disqualifiers = (
+        "didn't find section",
+        "remote not found",
+        "config file",
+        "permission denied",
+        "unauthorized",
+        "forbidden",
+        "invalid_grant",
+        "token",
+        "command not found",
+    )
+    if any(bad in lowered for bad in disqualifiers):
+        return False
+    if returncode == 3:
+        return True
+    if "directory not found" in lowered or "no such file or directory" in lowered:
+        return True
+    return False
+
+
+def parse_lsjson_payload(stdout: str, *, context: str) -> list[dict[str, object]]:
+    """Strictly parse rclone lsjson stdout into a validated list of JSON objects."""
+    stripped = stdout.strip()
+    if not stripped:
+        raise SyncError(
+            f"Error: Empty response from rclone lsjson while {context}.",
+            EXIT_SYNC_ERROR,
+        )
+    try:
+        entries = json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        raise SyncError(
+            f"Error: Unexpected non-JSON response from rclone lsjson while {context}.",
+            EXIT_SYNC_ERROR,
+        ) from exc
+    if not isinstance(entries, list):
+        raise SyncError(
+            f"Error: Unexpected JSON structure from rclone lsjson while {context}.",
+            EXIT_SYNC_ERROR,
+        )
+    validated: list[dict[str, object]] = []
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise SyncError(
+                f"Error: Malformed entry #{idx} (non-object) in rclone lsjson output while {context}.",
+                EXIT_SYNC_ERROR,
+            )
+        validated.append(entry)
+    return validated
+
+
+def validate_drive_entry_safety(
+    entry: dict[str, object],
+    *,
+    display_path: str,
+    seen_ids: dict[str, str],
+    ancestor_ids: frozenset[str] = frozenset(),
+    require_id: bool = True,
+) -> str:
+    """Validate Google Drive object ID, shortcut markers, Google Docs MIME, and ID uniqueness."""
+    raw_id = entry.get("ID")
+    has_id = isinstance(raw_id, str) and bool(raw_id.strip())
+    if require_id and not has_id:
+        raise SyncError(
+            f"Error: Google Drive entry '{display_path}' is missing a valid object ID.\n"
+            "Cannot safely verify shortcut or folder identity. Synchronization aborted.",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    mime_raw = entry.get("MimeType")
+    mime = mime_raw.strip().lower() if isinstance(mime_raw, str) else ""
+
+    # Official rclone docs: Google Drive shortcuts have a composite ID "<target_id>\t<shortcut_id>".
+    if (has_id and "\t" in str(raw_id)) or mime == GOOGLE_SHORTCUT_MIME:
+        raise SyncError(
+            f"Error: Google Drive shortcut detected at '{display_path}'.\n"
+            "Shortcuts can point outside the dedicated destination folder and are not allowed.\n"
+            "Synchronization aborted.",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    is_dir = entry.get("IsDir")
+    if (
+        not is_dir
+        and mime.startswith(GOOGLE_NATIVE_MIME_PREFIX)
+        and mime != GOOGLE_FOLDER_MIME
+    ):
+        raise SyncError(
+            f"Error: Google Docs/Sheets/Slides native document detected at '{display_path}' "
+            f"(MimeType: {mime}).\n"
+            "Dedicated Git sync destinations must not contain native Google Workspace documents.\n"
+            "Synchronization aborted.",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    if not has_id:
+        return ""
+    target_id = str(raw_id).strip()
+    if target_id in ancestor_ids:
+        raise SyncError(
+            f"Error: Google Drive object at '{display_path}' references an ancestor folder ID "
+            f"(cyclic/duplicate reference).\nSynchronization aborted.",
+            EXIT_VALIDATION_ERROR,
+        )
+    if target_id in seen_ids:
+        raise SyncError(
+            f"Error: Duplicate Google Drive object ID detected between '{seen_ids[target_id]}' "
+            f"and '{display_path}'.\nSynchronization aborted.",
+            EXIT_VALIDATION_ERROR,
+        )
+    seen_ids[target_id] = display_path
+    return target_id
+
+
+def inspect_drive_path_and_identity(
+    rclone_bin: str,
+    dest: Destination,
+) -> tuple[tuple[tuple[str, str], ...], bool]:
+    """Walk Google Drive ancestor folders down to destination, rejecting shortcuts/duplicates.
+
+    Returns (ancestor_chain, target_exists), where ancestor_chain is a tuple of
+    (relative_folder_path, drive_folder_id) pairs for every existing folder along the path.
+    """
+    assert dest.is_remote
+    segments = dest.remote_path.split("/")
+    drive_flags = rclone_drive_safety_flags(dest)
+    chain: list[tuple[str, str]] = []
+    seen_ids: dict[str, str] = {}
+
+    for depth, segment in enumerate(segments):
+        parent_prefix = "/".join(segments[:depth])
+        parent_target = (
+            f"{dest.remote_name}:{parent_prefix}" if parent_prefix else f"{dest.remote_name}:"
+        )
+        res = run_rclone(
+            rclone_bin,
+            ["lsjson", "--max-depth", "1", *drive_flags, parent_target],
+        )
+        if res.returncode != 0:
+            err_text = sanitize_error_text(res.stderr or res.stdout)
+            raise SyncError(
+                f"Error: Unable to inspect Google Drive folder '{parent_target}'.\n"
+                f"Details: {err_text or 'unknown error'}\n"
+                "Check network connectivity, remote permissions, or re-run 'rclone config'.\n"
+                "Synchronization aborted.",
+                EXIT_VALIDATION_ERROR,
+            )
+        err_line = has_rclone_error_output(res.stderr)
+        if err_line:
+            raise SyncError(
+                f"Error: rclone reported an error while inspecting '{parent_target}': {err_line}\n"
+                "Synchronization aborted.",
+                EXIT_VALIDATION_ERROR,
+            )
+
+        entries = parse_lsjson_payload(res.stdout, context=f"inspecting '{parent_target}'")
+        seg_norm = unicodedata.normalize("NFC", segment).casefold()
+        matches: list[dict[str, object]] = []
+        for entry in entries:
+            raw_name = entry.get("Name")
+            if not isinstance(raw_name, str) or not raw_name:
+                raw_path = entry.get("Path")
+                if not isinstance(raw_path, str) or not raw_path:
+                    raise SyncError(
+                        f"Error: Malformed entry missing Name/Path in '{parent_target}'.",
+                        EXIT_SYNC_ERROR,
+                    )
+                raw_name = raw_path.strip("/")
+            if not isinstance(entry.get("IsDir"), bool):
+                raise SyncError(
+                    f"Error: Malformed entry missing boolean IsDir for '{raw_name}' in '{parent_target}'.",
+                    EXIT_SYNC_ERROR,
+                )
+            if unicodedata.normalize("NFC", raw_name).casefold() == seg_norm:
+                matches.append(entry)
+
+        cur_rel = "/".join(segments[: depth + 1])
+        if len(matches) == 0:
+            raise SyncError(
+                f"Error: Google Drive destination folder '{cur_rel}' "
+                f"(in '{dest.rclone_target}') does not exist.\n"
+                "To guarantee ancestor and target folder ID verification across preview and "
+                "approval, please pre-create the dedicated empty destination folder in Google "
+                "Drive first, then re-run git-drive-sync.\n"
+                "Synchronization aborted.",
+                EXIT_VALIDATION_ERROR,
+            )
+
+        if len(matches) > 1:
+            raise SyncError(
+                f"Error: Duplicate or case/Unicode-colliding Google Drive entries found for "
+                f"path segment '{cur_rel}' ({len(matches)} matches).\n"
+                "Resolve duplicate folders manually in Google Drive before syncing.\n"
+                "Synchronization aborted.",
+                EXIT_VALIDATION_ERROR,
+            )
+
+        matched = matches[0]
+        if matched.get("IsDir") is not True:
+            raise SyncError(
+                f"Error: Google Drive destination path component '{cur_rel}' is a file, not a folder.\n"
+                "Synchronization aborted.",
+                EXIT_VALIDATION_ERROR,
+            )
+
+        obj_id = validate_drive_entry_safety(
+            matched,
+            display_path=cur_rel,
+            seen_ids=seen_ids,
+        )
+        chain.append((cur_rel, obj_id))
+
+    return tuple(chain), True
+
+
+def check_remote_access(rclone_bin: str, dest: Destination) -> None:
+    """Perform a read-only access and path safety check on a Google Drive destination."""
+    inspect_drive_path_and_identity(rclone_bin, dest)
+
+
+def get_backend_info(rclone_bin: str, target: str) -> BackendInfo:
+    """Query backend features and supported hashes from rclone."""
+    res = run_rclone(rclone_bin, ["backend", "features", target])
+    if res.returncode != 0:
+        err = sanitize_error_text(res.stderr or res.stdout)
+        raise SyncError(
+            f"Error: Unable to inspect backend features for '{target}'.\n"
+            f"Details: {err or 'unknown error'}",
+            EXIT_VALIDATION_ERROR,
+        )
+    try:
+        payload = json.loads(res.stdout)
+    except json.JSONDecodeError as exc:
+        raise SyncError(
+            f"Error: Unexpected response while checking backend features for '{target}'.",
+            EXIT_VALIDATION_ERROR,
+        ) from exc
+
+    hashes_raw = payload.get("Hashes")
+    hashes = (
+        frozenset(str(h).lower() for h in hashes_raw if isinstance(h, str))
+        if isinstance(hashes_raw, list)
+        else frozenset()
+    )
+    features = payload.get("Features") if isinstance(payload.get("Features"), dict) else {}
+    return BackendInfo(
+        name=str(payload.get("Name", "")),
+        root=str(payload.get("Root", "")),
+        string=str(payload.get("String", "")),
+        hashes=hashes,
+        case_insensitive=bool(features.get("CaseInsensitive", False)),
+        duplicate_files=bool(features.get("DuplicateFiles", False)),
+    )
+
+
+def verify_common_checksum(
+    rclone_bin: str,
+    source_path: Path,
+    dest: Destination,
+    dest_backend: BackendInfo,
+) -> str:
+    """Ensure source and destination share a locally verifiable checksum algorithm."""
+    local_info = get_backend_info(rclone_bin, str(source_path))
+    common = local_info.hashes & dest_backend.hashes
+    for preferred in VERIFIABLE_HASHES:
+        if preferred in common:
+            return preferred
+
+    raise SyncError(
+        "Error: No common verifiable checksum algorithm (md5, sha1, sha256, crc32) "
+        f"is supported between the local filesystem and destination '{dest.rclone_target}'.\n"
+        "Refusing to sync without checksum verification to avoid missing "
+        "same-size file modifications.\n"
+        "Synchronization aborted.",
+        EXIT_VALIDATION_ERROR,
+    )
+
+
+def validate_destination(
+    rclone_bin: str,
+    source_path: Path,
+    dest: Destination,
+) -> tuple[bool, BackendInfo, str, DestinationIdentity]:
+    """Validate destination registration, allowlist, access, checksums, and identity."""
+    validate_rclone_env()
+
+    if not dest.is_remote:
+        identity = inspect_local_destination(source_path, dest)
+        local_info = get_backend_info(rclone_bin, str(source_path))
+        checksum = verify_common_checksum(rclone_bin, source_path, dest, local_info)
+        return False, local_info, checksum, identity
+
+    remotes = list_rclone_remotes(rclone_bin)
+    if dest.remote_name not in remotes:
+        raise SyncError(
+            f'Error: rclone remote "{dest.remote_name}" is not configured.\n'
+            "To configure a new remote, run:\n"
+            "  rclone config\n"
+            "After configuration, run this command again.\n"
+            "Synchronization aborted.",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    remote_type = remotes[dest.remote_name]
+    if remote_type not in ALLOWED_REMOTE_TYPES:
+        allowed_str = ", ".join(sorted(ALLOWED_REMOTE_TYPES))
+        raise SyncError(
+            f'Error: rclone remote "{dest.remote_name}" uses backend type '
+            f'"{remote_type}", which is not supported in v{VERSION}.\n'
+            f"Allowed remote backend type(s): {allowed_str}.\n"
+            "Backends that can reference arbitrary hosts, local paths, or wrappers "
+            "(such as sftp, ftp, webdav, local, alias, union, combine, crypt) "
+            "are rejected to protect the local source repository.\n"
+            "Synchronization aborted.",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    verify_rclone_drive_flag_support(rclone_bin)
+    ancestor_chain, target_exists = inspect_drive_path_and_identity(rclone_bin, dest)
+    remote_info = get_backend_info(rclone_bin, f"{dest.remote_name}:")
+    checksum = verify_common_checksum(rclone_bin, source_path, dest, remote_info)
+    identity = DestinationIdentity(
+        is_remote=True,
+        remote_name=dest.remote_name,
+        remote_type=remote_type,
+        backend_name=remote_info.name,
+        backend_root=remote_info.root,
+        backend_string=remote_info.string,
+        backend_hashes=tuple(sorted(remote_info.hashes)),
+        remote_ancestor_chain=ancestor_chain,
+        remote_target_exists=target_exists,
+    )
+    return True, remote_info, checksum, identity
+
+
+def verify_destination_unchanged(
+    rclone_bin: str,
+    source_path: Path,
+    dest_arg: str,
+    expected_identity: DestinationIdentity,
+) -> Destination:
+    """Re-validate destination immediately after user confirmation before real sync."""
+    re_dest = parse_destination(dest_arg)
+    _remote_checked, _backend_info, _checksum, current_identity = validate_destination(
+        rclone_bin,
+        source_path,
+        re_dest,
+    )
+    if current_identity != expected_identity:
+        raise SyncError(
+            "Error: Destination definition or identity changed between preview and approval.\n"
+            "Approval has been invalidated and synchronization aborted for safety.",
+            EXIT_VALIDATION_ERROR,
+        )
+    return re_dest
+
+
+def inspect_destination_objects(
+    rclone_bin: str,
+    dest: Destination,
+    checksum_name: str,
+    *,
+    require_hashes: bool,
+    strict_collisions: bool = False,
+    ancestor_ids: frozenset[str] = frozenset(),
+    require_drive_ids: bool = False,
+    dest_exists: bool | None = None,
+) -> DestinationObjects:
+    """Inspect destination files and directories via rclone lsjson with strict schema checks.
+
+    Detects malformed entries, rclone error logs, exact duplicate paths, optional
+    case/NFC collisions, Google Drive shortcuts/Docs/duplicate IDs, and missing or
+    malformed per-object checksums.
+
+    When dest_exists is explicitly False for a local destination (independently verified
+    beforehand), skips rclone lsjson after re-confirming local non-existence so a missing
+    RCLONE_CONFIG NOTICE never causes a false rejection. When dest_exists is True, any
+    non-zero rclone lsjson result (including rc=3) is strictly rejected.
+    """
+    if not dest.is_remote and dest_exists is False:
+        assert dest.local_path is not None
+        if dest.local_path.exists() or dest.local_path.is_symlink():
+            raise SyncError(
+                f"Error: Local destination '{dest.local_path}' appeared unexpectedly during inspection.\n"
+                "Synchronization aborted.",
+                EXIT_VALIDATION_ERROR,
+            )
+        return DestinationObjects(files={}, dirs=set(), exists=False)
+
+    drive_flags = rclone_drive_safety_flags(dest) if (dest.is_remote and require_drive_ids) else []
+    args = [
+        "lsjson",
+        "--recursive",
+        "--hash",
+        "--hash-type",
+        checksum_name,
+        *drive_flags,
+        dest.rclone_target,
+    ]
+    res = run_rclone(rclone_bin, args)
+    if res.returncode != 0:
+        err = sanitize_error_text(res.stderr or res.stdout)
+        if dest_exists is not True and is_directory_not_found_error(res.returncode, err):
+            return DestinationObjects(files={}, dirs=set(), exists=False)
+        raise SyncError(
+            f"Error: Failed to inspect destination objects at '{dest.rclone_target}'.\n"
+            f"Details: {err or 'unknown error'}",
+            EXIT_SYNC_ERROR,
+        )
+
+    err_line = has_rclone_error_output(res.stderr)
+    if err_line:
+        raise SyncError(
+            f"Error: rclone reported an error while listing '{dest.rclone_target}': {err_line}\n"
+            "Synchronization aborted.",
+            EXIT_SYNC_ERROR,
+        )
+
+    entries = parse_lsjson_payload(res.stdout, context=f"inspecting '{dest.rclone_target}'")
+
+    files: dict[str, str] = {}
+    dirs: set[str] = set()
+    file_ids: dict[str, str] = {}
+    dir_ids: dict[str, str] = {}
+    seen_exact: set[str] = set()
+    seen_ids: dict[str, str] = {}
+    missing_or_bad_hashes: list[str] = []
+    expected_len = EXPECTED_HASH_LENGTHS.get(checksum_name)
+
+    for idx, entry in enumerate(entries):
+        raw_path_val = entry.get("Path")
+        if not isinstance(raw_path_val, str):
+            raise SyncError(
+                f"Error: Malformed entry #{idx} missing string 'Path' in rclone lsjson output.",
+                EXIT_SYNC_ERROR,
+            )
+        raw_path = raw_path_val.strip("/")
+        if not raw_path or "\x00" in raw_path or ".." in Path(raw_path).parts:
+            raise SyncError(
+                f"Error: Invalid object path in rclone lsjson output: {raw_path_val!r}",
+                EXIT_SYNC_ERROR,
+            )
+
+        is_dir_val = entry.get("IsDir")
+        if not isinstance(is_dir_val, bool):
+            raise SyncError(
+                f"Error: Malformed entry for '{raw_path}' missing boolean 'IsDir' in rclone lsjson output.",
+                EXIT_SYNC_ERROR,
+            )
+
+        if raw_path in seen_exact:
+            raise SyncError(
+                f"Error: Duplicate object path detected at destination: '{raw_path}'.\n"
+                "Refusing to sync to avoid ambiguous overwrites or deletions. "
+                "Resolve duplicate files/folders manually before retrying.",
+                EXIT_VALIDATION_ERROR,
+            )
+        seen_exact.add(raw_path)
+
+        obj_id = ""
+        if dest.is_remote:
+            obj_id = validate_drive_entry_safety(
+                entry,
+                display_path=raw_path,
+                seen_ids=seen_ids,
+                ancestor_ids=ancestor_ids,
+                require_id=require_drive_ids,
+            )
+        else:
+            raw_id = entry.get("ID")
+            if isinstance(raw_id, str) and raw_id.strip():
+                obj_id = raw_id.strip()
+
+        if is_dir_val:
+            dirs.add(raw_path)
+            if obj_id:
+                dir_ids[raw_path] = obj_id
+            continue
+
+        hashes = entry.get("Hashes")
+        digest = ""
+        if isinstance(hashes, dict):
+            val = hashes.get(checksum_name)
+            if isinstance(val, str):
+                digest = val.strip().lower()
+        if require_hashes:
+            if (
+                not digest
+                or not HEX_DIGEST_RE.match(digest)
+                or (expected_len is not None and len(digest) != expected_len)
+            ):
+                missing_or_bad_hashes.append(raw_path)
+        files[raw_path] = digest
+        if obj_id:
+            file_ids[raw_path] = obj_id
+
+    if missing_or_bad_hashes:
+        sample = ", ".join(missing_or_bad_hashes[:5])
+        extra = (
+            f" (+{len(missing_or_bad_hashes) - 5} more)"
+            if len(missing_or_bad_hashes) > 5
+            else ""
+        )
+        raise SyncError(
+            f"Error: Per-object checksum '{checksum_name}' is missing or invalid for "
+            f"file(s): {sample}{extra}.\n"
+            "Refusing to fall back to size-only comparison.\n"
+            "Synchronization aborted.",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    if strict_collisions:
+        check_path_collisions(list(seen_exact), label="destination", strict=True)
+
+    return DestinationObjects(
+        files=files,
+        dirs=dirs,
+        exists=True,
+        file_ids=file_ids,
+        dir_ids=dir_ids,
+    )
+
+
+def compute_local_hash(file_path: Path, checksum_name: str) -> str:
+    """Compute a locally verifiable hex checksum using Python stdlib."""
+    if checksum_name == "crc32":
+        crc = 0
+        with open(file_path, "rb") as fp:
+            while chunk := fp.read(65536):
+                crc = zlib.crc32(chunk, crc)
+        return f"{crc & 0xFFFFFFFF:08x}"
+
+    hasher = hashlib.new(checksum_name)
+    with open(file_path, "rb") as fp:
+        while chunk := fp.read(65536):
+            hasher.update(chunk)
+    return hasher.hexdigest().lower()
+
+
+def rclone_encode_local_path(rel_posix: str) -> str:
+    """Map standard ASCII control characters the same way rclone's local encoder does."""
+    out_chars: list[str] = []
+    for ch in rel_posix:
+        code = ord(ch)
+        if code < 0x20:
+            out_chars.append(chr(0x2400 + code))
+        elif code == 0x7F:
+            out_chars.append("\u2421")
+        else:
+            out_chars.append(ch)
+    return "".join(out_chars)
+
+
+def build_and_verify_snapshot_manifest(
+    rclone_bin: str,
+    snapshot_dir: Path,
+    checksum_name: str,
+) -> SnapshotManifest:
+    """Independently hash snapshot files and verify 1-to-1 path+hash parity with rclone lsjson.
+
+    Must run BEFORE preview and transfer so filenames that rclone cannot hash or
+    unambiguously represent are rejected without modifying the destination.
+    """
+    local_files: dict[str, str] = {}
+    local_dirs: set[str] = set()
+    essential_present: set[str] = set()
+
+    for cur, dirs, files in os.walk(snapshot_dir, followlinks=False):
+        dirs.sort()
+        files.sort()
+        cur_path = Path(cur)
+        for dname in dirs:
+            dpath = cur_path / dname
+            rel_d = dpath.relative_to(snapshot_dir).as_posix()
+            local_dirs.add(rel_d)
+            if rel_d in ESSENTIAL_GIT_DIRS:
+                essential_present.add(rel_d)
+        for fname in files:
+            fpath = cur_path / fname
+            rel_f = fpath.relative_to(snapshot_dir).as_posix()
+            local_files[rel_f] = compute_local_hash(fpath, checksum_name)
+
+    snap_dest = Destination(raw=str(snapshot_dir), is_remote=False, local_path=snapshot_dir)
+    try:
+        rclone_objs = inspect_destination_objects(
+            rclone_bin,
+            snap_dest,
+            checksum_name,
+            require_hashes=True,
+            strict_collisions=False,
+        )
+    except SyncError as exc:
+        raise SyncError(
+            f"Error: Snapshot pre-transfer verification failed before syncing.\n{exc}",
+            EXIT_VALIDATION_ERROR,
+        ) from exc
+
+    expected_rclone_files: dict[str, str] = {}
+    for local_path, digest in local_files.items():
+        rc_path = rclone_encode_local_path(local_path)
+        if rc_path in expected_rclone_files:
+            raise SyncError(
+                f"Error: Ambiguous rclone filename encoding collision in snapshot for '{local_path}'.\n"
+                "Refusing to sync before transfer. Synchronization aborted.",
+                EXIT_VALIDATION_ERROR,
+            )
+        expected_rclone_files[rc_path] = digest
+
+    expected_rclone_dirs: set[str] = set()
+    for local_dir in local_dirs:
+        rc_dir = rclone_encode_local_path(local_dir)
+        if rc_dir in expected_rclone_dirs:
+            raise SyncError(
+                f"Error: Ambiguous rclone directory encoding collision in snapshot for '{local_dir}'.\n"
+                "Refusing to sync before transfer. Synchronization aborted.",
+                EXIT_VALIDATION_ERROR,
+            )
+        expected_rclone_dirs.add(rc_dir)
+
+    missing_files = sorted(set(expected_rclone_files) - set(rclone_objs.files))
+    extra_files = sorted(set(rclone_objs.files) - set(expected_rclone_files))
+    mismatched_files = sorted(
+        p
+        for p in (set(expected_rclone_files) & set(rclone_objs.files))
+        if expected_rclone_files[p] != rclone_objs.files[p]
+    )
+    missing_dirs = sorted(expected_rclone_dirs - rclone_objs.dirs)
+    extra_dirs = sorted(rclone_objs.dirs - expected_rclone_dirs)
+
+    if missing_files or extra_files or mismatched_files or missing_dirs or extra_dirs:
+        details: list[str] = []
+        if missing_files:
+            details.append(f"unrepresentable_files={len(missing_files)} (e.g. {missing_files[0]})")
+        if extra_files:
+            details.append(f"unexpected_rclone_files={len(extra_files)} (e.g. {extra_files[0]})")
+        if mismatched_files:
+            details.append(f"hash_mismatch={len(mismatched_files)} (e.g. {mismatched_files[0]})")
+        if missing_dirs:
+            details.append(f"missing_dirs={len(missing_dirs)} (e.g. {missing_dirs[0]})")
+        if extra_dirs:
+            details.append(f"extra_dirs={len(extra_dirs)} (e.g. {extra_dirs[0]})")
+        raise SyncError(
+            "Error: Snapshot cannot be safely represented or checksum-verified by rclone "
+            f"before transfer ({', '.join(details)}).\n"
+            "Rename or remove unsupported filenames before retrying. Synchronization aborted.",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    return SnapshotManifest(
+        files=dict(rclone_objs.files),
+        dirs=set(rclone_objs.dirs),
+        essential_dirs=frozenset(rclone_encode_local_path(d) for d in essential_present),
+    )
+
+
+def verify_post_sync_integrity(
+    rclone_bin: str,
+    snapshot_dir: Path,
+    dest: Destination,
+    checksum_name: str,
+    *,
+    snapshot_manifest: SnapshotManifest | None = None,
+    ancestor_ids: frozenset[str] = frozenset(),
+) -> None:
+    """Verify destination files, per-object checksums, and directories match snapshot after sync."""
+    manifest = (
+        snapshot_manifest
+        if snapshot_manifest is not None
+        else build_and_verify_snapshot_manifest(rclone_bin, snapshot_dir, checksum_name)
+    )
+
+    actual_objs = inspect_destination_objects(
+        rclone_bin,
+        dest,
+        checksum_name,
+        require_hashes=True,
+        strict_collisions=dest.is_remote,
+        ancestor_ids=ancestor_ids,
+        require_drive_ids=dest.is_remote,
+    )
+    if not actual_objs.exists:
+        raise SyncError(
+            "Error: Post-sync verification failed: destination directory does not exist after sync.",
+            EXIT_SYNC_ERROR,
+        )
+
+    expected_files = manifest.files
+    actual_files = actual_objs.files
+    missing_files = sorted(set(expected_files) - set(actual_files))
+    extra_files = sorted(set(actual_files) - set(expected_files))
+    mismatched_files = sorted(
+        path
+        for path in (set(expected_files) & set(actual_files))
+        if expected_files[path] != actual_files[path]
+    )
+
+    expected_dirs = manifest.dirs
+    actual_dirs = actual_objs.dirs
+    missing_dirs = sorted(expected_dirs - actual_dirs)
+    extra_dirs = sorted(actual_dirs - expected_dirs)
+    missing_essential = sorted(manifest.essential_dirs - actual_dirs)
+
+    if (
+        missing_files
+        or extra_files
+        or mismatched_files
+        or missing_dirs
+        or extra_dirs
+        or missing_essential
+    ):
+        parts: list[str] = []
+        if missing_files:
+            parts.append(f"missing_files={len(missing_files)} (e.g. {missing_files[0]})")
+        if extra_files:
+            parts.append(f"extra_files={len(extra_files)} (e.g. {extra_files[0]})")
+        if mismatched_files:
+            parts.append(f"checksum_mismatch={len(mismatched_files)} (e.g. {mismatched_files[0]})")
+        if missing_essential:
+            parts.append(
+                f"missing_essential_git_dirs={len(missing_essential)} (e.g. {missing_essential[0]})"
+            )
+        if missing_dirs:
+            parts.append(f"missing_dirs={len(missing_dirs)} (e.g. {missing_dirs[0]})")
+        if extra_dirs:
+            parts.append(f"extra_dirs={len(extra_dirs)} (e.g. {extra_dirs[0]})")
+        raise SyncError(
+            "Error: Post-sync verification failed: " + ", ".join(parts) + ".\n"
+            "The destination does not match the local snapshot.",
+            EXIT_SYNC_ERROR,
+        )
+
+
+def parse_nul_paths(data: bytes) -> list[str]:
+    """Decode NUL-delimited Git output safely using surrogateescape."""
+    if not data:
+        return []
+    return [os.fsdecode(item) for item in data.split(b"\x00") if item]
+
+
+def validate_relative_path(rel_path: str) -> None:
+    """Reject absolute paths, parent traversal, or NUL bytes."""
+    if not rel_path or "\x00" in rel_path:
+        raise SyncError("Error: Invalid empty or NUL-containing path in repository.")
+    if rel_path.startswith("/"):
+        raise SyncError(f"Error: Absolute path rejected from Git output: {rel_path}")
+    if ".." in Path(rel_path).parts:
+        raise SyncError(f"Error: Path traversal segment rejected: {rel_path}")
+
+
+def inspect_path_components(
+    source_path: Path,
+    rel_path: str,
+    *,
+    expected_dev: int | None = None,
+) -> os.stat_result | None:
+    """Validate every path component from source_path down to rel_path."""
+    validate_relative_path(rel_path)
+    parts = Path(rel_path).parts
+    current = source_path
+
+    for idx, part in enumerate(parts):
+        current = current / part
+        is_leaf = idx == len(parts) - 1
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise SyncError(
+                f"Error: Cannot inspect path '{rel_path}': {exc}",
+                EXIT_VALIDATION_ERROR,
+            ) from exc
+
+        if stat.S_ISLNK(st.st_mode):
+            kind = "file" if is_leaf else "parent directory"
+            rel_cur = current.relative_to(source_path).as_posix()
+            raise SyncError(
+                f"Error: Symlink {kind} is not supported: {rel_cur} (while reading {rel_path})",
+                EXIT_VALIDATION_ERROR,
+            )
+
+        if expected_dev is not None and stat.S_ISDIR(st.st_mode) and st.st_dev != expected_dev:
+            rel_cur = current.relative_to(source_path).as_posix()
+            raise SyncError(
+                f"Error: Cross-filesystem mount point detected inside source repository: {rel_cur}",
+                EXIT_VALIDATION_ERROR,
+            )
+
+        if not is_leaf:
+            if not stat.S_ISDIR(st.st_mode):
+                rel_cur = current.relative_to(source_path).as_posix()
+                raise SyncError(
+                    f"Error: Non-directory parent component rejected: {rel_cur}",
+                    EXIT_VALIDATION_ERROR,
+                )
+            continue
+
+        if stat.S_ISDIR(st.st_mode):
+            if (current / ".git").exists():
+                raise SyncError(
+                    f"Error: Nested Git repository is not supported: {rel_path}",
+                    EXIT_VALIDATION_ERROR,
+                )
+            raise SyncError(
+                f"Error: Unsupported directory entry: {rel_path}",
+                EXIT_VALIDATION_ERROR,
+            )
+        if not stat.S_ISREG(st.st_mode):
+            raise SyncError(
+                f"Error: Special file type is not supported: {rel_path}",
+                EXIT_VALIDATION_ERROR,
+            )
+
+        resolved_parent = current.parent.resolve(strict=True)
+        if not is_relative_to(resolved_parent, source_path):
+            raise SyncError(
+                f"Error: Path resolves outside the source repository: {rel_path}",
+                EXIT_VALIDATION_ERROR,
+            )
+        return st
+
+    return None
+
+
+def safe_open_regular_nofollow(source_path: Path, rel_path: str) -> tuple[int, os.stat_result]:
+    """Open rel_path beneath source_path using O_NOFOLLOW and O_NONBLOCK on leaf."""
+    validate_relative_path(rel_path)
+    parts = Path(rel_path).parts
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+
+    dir_fd = os.open(str(source_path), dir_flags)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        file_fd = os.open(parts[-1], file_flags, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise SyncError(
+                f"Error: Unsafe symlink or non-directory component detected while opening: {rel_path}",
+                EXIT_VALIDATION_ERROR,
+            ) from exc
+        raise SyncError(
+            f"Error: Failed to safely open '{rel_path}': {exc}",
+            EXIT_SYNC_ERROR,
+        ) from exc
+    finally:
+        os.close(dir_fd)
+
+    try:
+        st = os.fstat(file_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SyncError(
+                f"Error: File changed to unsupported type during snapshot: {rel_path}",
+                EXIT_VALIDATION_ERROR,
+            )
+        return file_fd, st
+    except Exception:
+        os.close(file_fd)
+        raise
+
+
+def check_staged_special_modes(git_bin: str, source_path: Path) -> None:
+    """Reject symlinks (120000) and submodules/gitlinks (160000) in the index."""
+    res = run_git(git_bin, source_path, ["ls-files", "--stage", "-z"], binary=True)
+    if res.returncode != 0:
+        err = sanitize_error_text(os.fsdecode(res.stderr))
+        raise SyncError(f"Error: Failed to inspect Git index: {err}")
+    for entry in parse_nul_paths(bytes(res.stdout)):
+        mode = entry.split(" ", 1)[0]
+        if mode == "120000":
+            raise SyncError(
+                f"Error: Symlinks tracked in Git are not supported: {entry}",
+                EXIT_VALIDATION_ERROR,
+            )
+        if mode == "160000":
+            raise SyncError(
+                f"Error: Git submodules (gitlinks) are not supported: {entry}",
+                EXIT_VALIDATION_ERROR,
+            )
+
+
+def collect_worktree_files(git_bin: str, source_path: Path) -> list[str]:
+    """Collect existing tracked and non-ignored untracked regular files."""
+    source_dev = os.lstat(source_path).st_dev
+    res = run_git(
+        git_bin,
+        source_path,
+        ["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+        binary=True,
+    )
+    stderr_text = os.fsdecode(res.stderr).strip()
+    if res.returncode != 0:
+        err = sanitize_error_text(stderr_text)
+        raise SyncError(f"Error: Failed to list Git repository files: {err}")
+    if stderr_text:
+        err = sanitize_error_text(stderr_text)
+        raise SyncError(
+            "Error: Git reported warnings or unreadable paths while listing repository files:\n"
+            f"  {err}\n"
+            "Refusing to sync with a potentially incomplete file list to prevent unintended deletions.\n"
+            "Check file and directory permissions, then retry. Synchronization aborted.",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    seen: set[str] = set()
+    collected: list[str] = []
+    for rel_path in parse_nul_paths(bytes(res.stdout)):
+        if rel_path in seen:
+            continue
+        seen.add(rel_path)
+
+        validate_relative_path(rel_path)
+        if rel_path == ".git" or rel_path.startswith(".git/"):
+            continue
+
+        if rel_path.endswith("/"):
+            stripped = rel_path.rstrip("/")
+            dir_st = inspect_path_components(source_path, stripped, expected_dev=source_dev)
+            if dir_st is None and (source_path / stripped / ".git").exists():
+                raise SyncError(
+                    f"Error: Nested Git repository is not supported: {rel_path}",
+                    EXIT_VALIDATION_ERROR,
+                )
+            raise SyncError(
+                f"Error: Unsupported directory entry in Git listing: {rel_path}",
+                EXIT_VALIDATION_ERROR,
+            )
+
+        st = inspect_path_components(source_path, rel_path, expected_dev=source_dev)
+        if st is None:
+            continue
+        collected.append(rel_path)
+
+    return collected
+
+
+def collect_git_dir_files(source_path: Path) -> list[str]:
+    """Collect all regular files inside .git, rejecting unsupported entries."""
+    source_dev = os.lstat(source_path).st_dev
+    git_dir = source_path / ".git"
+    collected: list[str] = []
+
+    def _on_walk_error(exc: OSError) -> NoReturn:
+        raw_target = getattr(exc, "filename", None)
+        if raw_target:
+            try:
+                display_target = str(Path(raw_target).relative_to(source_path))
+            except ValueError:
+                display_target = str(raw_target)
+        else:
+            display_target = ".git"
+        raise SyncError(
+            f"Error: Cannot read .git directory '{display_target}': {sanitize_error_text(str(exc))}\n"
+            "Refusing to sync with an incomplete .git tree to prevent repository corruption.\n"
+            "Check permissions and retry. Synchronization aborted.",
+            EXIT_VALIDATION_ERROR,
+        ) from exc
+
+    for root, dirs, files in os.walk(git_dir, followlinks=False, onerror=_on_walk_error):
+        dirs.sort()
+        files.sort()
+        root_path = Path(root)
+
+        for dname in dirs:
+            dpath = root_path / dname
+            rel_d = dpath.relative_to(source_path)
+            try:
+                st = os.lstat(dpath)
+            except OSError as exc:
+                raise SyncError(
+                    f"Error: Cannot inspect .git directory '{rel_d}': {sanitize_error_text(str(exc))}\n"
+                    "Synchronization aborted.",
+                    EXIT_VALIDATION_ERROR,
+                ) from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise SyncError(
+                    f"Error: Symlink inside .git is not supported: {rel_d}",
+                    EXIT_VALIDATION_ERROR,
+                )
+            if st.st_dev != source_dev:
+                raise SyncError(
+                    f"Error: Cross-filesystem mount point detected inside .git: {rel_d}",
+                    EXIT_VALIDATION_ERROR,
+                )
+            if rel_d.parts[:2] == (".git", "modules") or rel_d.parts[:2] == (".git", "worktrees"):
+                raise SyncError(
+                    f"Error: Unsupported .git structure detected: {rel_d}",
+                    EXIT_VALIDATION_ERROR,
+                )
+
+        for fname in files:
+            fpath = root_path / fname
+            rel_f = fpath.relative_to(source_path)
+            if fname.endswith(".lock"):
+                raise SyncError(
+                    f"Error: Git lock file detected: {rel_f}",
+                    EXIT_VALIDATION_ERROR,
+                )
+            if rel_f.as_posix() == ".git/objects/info/alternates":
+                raise SyncError(
+                    "Error: External Git object stores (alternates) are not supported.",
+                    EXIT_VALIDATION_ERROR,
+                )
+
+            try:
+                st = os.lstat(fpath)
+            except OSError as exc:
+                raise SyncError(
+                    f"Error: Cannot inspect '{rel_f}': {exc}",
+                    EXIT_VALIDATION_ERROR,
+                ) from exc
+
+            if stat.S_ISLNK(st.st_mode):
+                raise SyncError(
+                    f"Error: Symlink inside .git is not supported: {rel_f}",
+                    EXIT_VALIDATION_ERROR,
+                )
+            if not stat.S_ISREG(st.st_mode):
+                raise SyncError(
+                    f"Error: Special file inside .git is not supported: {rel_f}",
+                    EXIT_VALIDATION_ERROR,
+                )
+
+
+            collected.append(rel_f.as_posix())
+
+    return collected
+
+
+def check_path_collisions(paths: list[str], *, label: str, strict: bool) -> None:
+    """Detect case-insensitive and Unicode NFC collisions across files and parent dirs."""
+    all_entries: set[str] = set()
+    for rel in paths:
+        parts = Path(rel).parts
+        for idx in range(1, len(parts) + 1):
+            all_entries.add("/".join(parts[:idx]))
+
+    case_map: dict[str, str] = {}
+    nfc_map: dict[str, str] = {}
+    collisions: list[str] = []
+
+    for entry in sorted(all_entries):
+        norm_nfc = unicodedata.normalize("NFC", entry)
+        lower = norm_nfc.casefold()
+        if norm_nfc in nfc_map and nfc_map[norm_nfc] != entry:
+            collisions.append(f"Unicode NFC collision: '{nfc_map[norm_nfc]}' vs '{entry}'")
+        else:
+            nfc_map[norm_nfc] = entry
+
+        if lower in case_map and case_map[lower] != entry:
+            collisions.append(f"Case-insensitive collision: '{case_map[lower]}' vs '{entry}'")
+        else:
+            case_map[lower] = entry
+
+    if not collisions:
+        return
+
+    sample = "\n".join(f"  - {c}" for c in collisions[:10])
+    extra = f"\n  ... and {len(collisions) - 10} more" if len(collisions) > 10 else ""
+    if strict:
+        raise SyncError(
+            f"Error: Filename/directory collision(s) detected in {label} "
+            f"(unsafe on case-insensitive or Unicode-normalizing cloud backends):\n"
+            f"{sample}{extra}\n"
+            "Synchronization aborted.",
+            EXIT_VALIDATION_ERROR,
+        )
+
+
+def collect_source_files(git_bin: str, source_path: Path) -> tuple[list[str], list[str]]:
+    """Validate special repo features and collect worktree + .git file lists."""
+    validate_source_mounts(source_path, read_mountinfo())
+    check_staged_special_modes(git_bin, source_path)
+    worktree_files = collect_worktree_files(git_bin, source_path)
+    git_files = collect_git_dir_files(source_path)
+    return worktree_files, git_files
+
+
+def create_snapshot(
+    git_bin: str,
+    source_path: Path,
+    worktree_files: list[str],
+    git_files: list[str],
+    snapshot_dir: Path,
+) -> None:
+    """Copy collected files into an isolated temporary snapshot directory."""
+    resolved_snap = snapshot_dir.resolve()
+    if is_relative_to(resolved_snap, source_path) or is_relative_to(source_path, resolved_snap):
+        raise SyncError(
+            "Error: Temporary snapshot directory overlaps with source repository.",
+            EXIT_VALIDATION_ERROR,
+        )
+
+    for essential in ESSENTIAL_GIT_DIRS:
+        if (source_path / essential).is_dir():
+            (snapshot_dir / essential).mkdir(parents=True, exist_ok=True)
+
+    source_dev = os.lstat(source_path).st_dev
+    all_files = [*worktree_files, *git_files]
+
+    # Step 1: Capture initial metadata for all targets before starting any copies.
+    initial_stats: dict[str, tuple[int, int, int, int]] = {}
+    for rel_path in all_files:
+        st0 = inspect_path_components(source_path, rel_path, expected_dev=source_dev)
+        if st0 is None:
+            raise SyncError(
+                f"Error: Source file disappeared before snapshot copy: {rel_path}",
+                EXIT_SYNC_ERROR,
+            )
+        initial_stats[rel_path] = (st0.st_dev, st0.st_ino, st0.st_size, st0.st_mtime_ns)
+
+    # Step 2: Copy each file using O_NOFOLLOW + O_NONBLOCK and verify against initial metadata.
+    for rel_path in all_files:
+        dst = snapshot_dir / rel_path
+        src_fd, opened_st = safe_open_regular_nofollow(source_path, rel_path)
+        try:
+            opened_sig = (
+                opened_st.st_dev,
+                opened_st.st_ino,
+                opened_st.st_size,
+                opened_st.st_mtime_ns,
+            )
+            if opened_sig != initial_stats[rel_path]:
+                raise SyncError(
+                    f"Error: Source file changed before/during snapshot open: {rel_path}",
+                    EXIT_SYNC_ERROR,
+                )
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            with os.fdopen(src_fd, "rb") as src_fp:
+                src_fd = -1
+                with open(dst, "wb") as dst_fp:
+                    shutil.copyfileobj(src_fp, dst_fp)
+            shutil.copystat(source_path / rel_path, dst, follow_symlinks=False)
+        except SyncError:
+            raise
+        except OSError as exc:
+            raise SyncError(
+                f"Error: Failed to copy '{rel_path}' into snapshot: {exc}",
+                EXIT_SYNC_ERROR,
+            ) from exc
+        finally:
+            if src_fd != -1:
+                os.close(src_fd)
+
+    # Step 3: Post-copy consistency verification across worktree, .git, and mounts.
+    validate_source_mounts(source_path, read_mountinfo())
+    check_git_locks(source_path / ".git")
+    current_worktree = collect_worktree_files(git_bin, source_path)
+    if set(current_worktree) != set(worktree_files):
+        raise SyncError(
+            "Error: Repository worktree file list changed while creating snapshot. "
+            "Avoid editing files or running Git commands during synchronization.",
+            EXIT_SYNC_ERROR,
+        )
+
+    current_git_files = collect_git_dir_files(source_path)
+    if set(current_git_files) != set(git_files):
+        raise SyncError(
+            "Error: Repository .git file list changed while creating snapshot. "
+            "Avoid editing files or running Git commands during synchronization.",
+            EXIT_SYNC_ERROR,
+        )
+
+    for rel_path, orig_sig in initial_stats.items():
+        st_after = inspect_path_components(source_path, rel_path, expected_dev=source_dev)
+        if st_after is None:
+            raise SyncError(
+                f"Error: Source file became unavailable during snapshot: {rel_path}",
+                EXIT_SYNC_ERROR,
+            )
+        after_sig = (st_after.st_dev, st_after.st_ino, st_after.st_size, st_after.st_mtime_ns)
+        if after_sig != orig_sig:
+            raise SyncError(
+                f"Error: Source file was modified during snapshot: {rel_path}. "
+                "Synchronization aborted.",
+                EXIT_SYNC_ERROR,
+            )
+
+
+def list_destination_files(rclone_bin: str, dest: Destination) -> set[str] | None:
+    """List existing files at destination to distinguish new vs updated copies."""
+    res = run_rclone(
+        rclone_bin,
+        ["lsf", "--files-only", "--recursive", *rclone_drive_safety_flags(dest), dest.rclone_target],
+    )
+    if res.returncode != 0:
+        err = sanitize_error_text(res.stderr or res.stdout)
+        if is_directory_not_found_error(res.returncode, err):
+            return set()
+        return None
+    return {line for line in res.stdout.splitlines() if line}
+
+
+def run_rclone_preview(
+    rclone_bin: str,
+    snapshot_dir: Path,
+    dest: Destination,
+    *,
+    verbose: bool,
+    existing_dest_files: set[str] | None = None,
+) -> SyncPreview:
+    """Run rclone sync --dry-run and strictly parse planned file and directory changes."""
+    args = [
+        "sync",
+        str(snapshot_dir),
+        dest.rclone_target,
+        "--dry-run",
+        *rclone_sync_flags(),
+        *rclone_drive_safety_flags(dest),
+        "--use-json-log",
+        "--log-level",
+        "NOTICE",
+    ]
+    res = run_rclone(rclone_bin, args)
+    if res.returncode != 0:
+        err = sanitize_error_text(res.stderr or res.stdout)
+        raise SyncError(
+            f"Error: Preview failed; destination was not modified.\n"
+            f"Details: {err or 'unknown error'}\n"
+            "Synchronization aborted.",
+            EXIT_SYNC_ERROR,
+        )
+
+    preview = SyncPreview()
+    copy_items: list[str] = []
+    delete_count = 0
+    delete_dir_count = 0
+    parsed_all = True
+    combined_lines = [line for line in res.stderr.splitlines() if line.strip()]
+
+    for line in combined_lines:
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            parsed_all = False
+            preview.has_unrecognized = True
+            preview.raw_lines.append(sanitize_error_text(line))
+            continue
+
+        if not isinstance(obj, dict):
+            parsed_all = False
+            preview.has_unrecognized = True
+            preview.raw_lines.append(sanitize_error_text(line))
+            continue
+
+        level = str(obj.get("level", "")).lower()
+        msg = str(obj.get("msg", ""))
+        item = str(obj.get("object", ""))
+        skipped = str(obj.get("skipped", "")).lower()
+
+        if level in ("error", "critical", "fatal"):
+            err_detail = sanitize_error_text(f"{msg} ({item})" if item else msg)
+            raise SyncError(
+                f"Error: Preview reported a fatal/error log entry: {err_detail}\n"
+                "Synchronization aborted.",
+                EXIT_SYNC_ERROR,
+            )
+
+        if "stats" in obj and isinstance(obj["stats"], dict):
+            stats_obj = obj["stats"]
+            if stats_obj.get("fatalError") or int(stats_obj.get("errors", 0) or 0) > 0:
+                raise SyncError(
+                    "Error: Preview stats reported errors; synchronization aborted.",
+                    EXIT_SYNC_ERROR,
+                )
+            if verbose and msg.strip():
+                preview.raw_lines.append(sanitize_error_text(msg.strip()))
+            continue
+
+        if msg.startswith("Config file ") and msg.endswith("not found - using defaults"):
+            continue
+
+        if skipped == "delete" or "Skipped delete as --dry-run is set" in msg:
+            delete_count += 1
+            if item:
+                preview.deleted_paths.append(item)
+            preview.raw_lines.append(f"DELETE FILE: {item}")
+        elif skipped == "remove directory" or "Skipped remove directory as --dry-run is set" in msg:
+            delete_dir_count += 1
+            if item:
+                preview.deleted_dir_paths.append(item)
+            preview.raw_lines.append(f"DELETE DIR : {item}")
+        elif skipped == "copy" or "Skipped copy as --dry-run is set" in msg:
+            copy_items.append(item)
+            preview.raw_lines.append(f"COPY FILE  : {item}")
+        elif skipped == "make directory" or "Skipped make directory as --dry-run is set" in msg:
+            if verbose:
+                preview.raw_lines.append(f"MAKE DIR   : {item}")
+        elif "Skipped set directory modification time" in msg:
+            if verbose:
+                preview.raw_lines.append(f"MTIME DIR  : {item}")
+        else:
+            parsed_all = False
+            preview.has_unrecognized = True
+            rendered = f"[{level or 'unknown'}] {msg}"
+            if item:
+                rendered += f" (object: {item})"
+            preview.raw_lines.append(sanitize_error_text(rendered))
+
+    if parsed_all:
+        dest_files = (
+            existing_dest_files
+            if existing_dest_files is not None
+            else list_destination_files(rclone_bin, dest)
+        )
+        if dest_files is not None:
+            new_count = sum(1 for it in copy_items if it not in dest_files)
+            upd_count = sum(1 for it in copy_items if it in dest_files)
+            preview.parsed = True
+            preview.new_files = new_count
+            preview.updated_files = upd_count
+            preview.deleted_files = delete_count
+            preview.deleted_dirs = delete_dir_count
+        else:
+            preview.parsed = False
+    else:
+        preview.parsed = False
+        preview.new_files = None
+        preview.updated_files = None
+        preview.deleted_files = None
+        preview.deleted_dirs = None
+
+    return preview
+
+
+def print_preview(preview: SyncPreview, *, verbose: bool) -> None:
+    """Display preview counts and deletion targets without fabricating unknown counts."""
+    if preview.parsed:
+        print("Planned changes:")
+        print(f"  New files    : {preview.new_files}")
+        print(f"  Updated files: {preview.updated_files}")
+        print(f"  Deleted files: {preview.deleted_files}")
+        print(f"  Deleted dirs : {preview.deleted_dirs}")
+    else:
+        print("Planned changes: Unknown (unrecognized or non-standard rclone preview output)")
+        for line in preview.raw_lines:
+            print(f"  {line}")
+
+    if preview.deleted_paths:
+        print("Files to be deleted at destination:")
+        for path in preview.deleted_paths:
+            print(f"  - {path}")
+
+    if preview.deleted_dir_paths:
+        print("Directories to be deleted at destination:")
+        for path in preview.deleted_dir_paths:
+            print(f"  - {path}/")
+
+    if verbose and preview.parsed and preview.raw_lines:
+        print("Details:")
+        for line in preview.raw_lines:
+            print(f"  {line}")
+
+
+def confirm_sync() -> bool:
+    """Require explicit interactive confirmation (default No)."""
+    if not sys.stdin.isatty():
+        raise SyncError(
+            "Error: Non-interactive environment detected. "
+            "Explicit user confirmation is required before synchronizing.\n"
+            "Use --dry-run to preview changes without modifying the destination.\n"
+            "Synchronization aborted.",
+            EXIT_CANCELLED,
+        )
+
+    print("WARNING: Destination-only files and empty directories will be deleted.")
+    print("Note: Concurrent external changes after post-approval verification cannot be prevented atomically.")
+    try:
+        answer = input("Proceed with synchronization? [y/N]: ")
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
+def run_rclone_sync(
+    rclone_bin: str,
+    snapshot_dir: Path,
+    dest: Destination,
+    *,
+    verbose: bool,
+) -> None:
+    """Execute one-way mirror synchronization from snapshot to destination."""
+    args = [
+        "sync",
+        str(snapshot_dir),
+        dest.rclone_target,
+        *rclone_sync_flags(),
+        *rclone_drive_safety_flags(dest),
+    ]
+    if verbose:
+        args.append("-v")
+
+    res = run_rclone(rclone_bin, args)
+    if verbose and res.stderr:
+        print(sanitize_error_text(res.stderr), file=sys.stderr)
+    if res.returncode != 0:
+        err = sanitize_error_text(res.stderr or res.stdout)
+        raise SyncError(
+            f"Error: Synchronization failed (rclone exit code {res.returncode}).\n"
+            f"Details: {err or 'unknown error'}\n"
+            "The destination may be partially updated. Re-run after resolving "
+            "the issue to repair missing or mismatched files.",
+            EXIT_SYNC_ERROR,
+        )
+
+
+def cleanup_snapshot(snapshot_dir: Path) -> bool:
+    """Remove temporary snapshot directory and report whether cleanup succeeded."""
+    print("Cleaning up... ", end="", flush=True)
+    try:
+        shutil.rmtree(snapshot_dir)
+    except OSError as exc:
+        print("FAILED")
+        print(
+            f"Warning: Failed to clean up temporary snapshot '{snapshot_dir}': {exc}\n"
+            "Please remove this temporary directory manually after checking permissions.",
+            file=sys.stderr,
+        )
+        return False
+    if snapshot_dir.exists():
+        print("FAILED")
+        print(
+            f"Warning: Failed to clean up temporary snapshot '{snapshot_dir}': directory still exists.\n"
+            "Please remove this temporary directory manually.",
+            file=sys.stderr,
+        )
+        return False
+    print("OK")
+    return True
+
+
+def run_cli(argv: list[str] | None = None) -> int:
+    """Main entry point returning a process exit code."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    snapshot_dir: Path | None = None
+
+    def handle_signal(signum: int, _frame: object) -> NoReturn:
+        raise KeyboardInterrupt(f"Interrupted by signal {signum}")
+
+    prev_sigterm = signal.signal(signal.SIGTERM, handle_signal)
+
+    try:
+        print("Git Drive Sync")
+        print("--------------------------------------")
+        print(f"Source      : {args.source}")
+        print(f"Destination : {args.destination}")
+        print("Mode        : One-way mirror" + (" (dry-run)" if args.dry_run else ""))
+        print("Include .git: Yes")
+        print("Git ignore  : Enabled")
+        print()
+
+        print("Checking dependencies...")
+        git_bin, rclone_bin = check_dependencies()
+        print("  git    [OK]")
+        print("  rclone [OK]")
+
+        print("Checking source...")
+        source_path = validate_source(git_bin, args.source)
+        print("  Git repository [OK]")
+        print("  Repository root [OK]")
+        print("  .git directory [OK]")
+
+        print("Checking destination...")
+        dest = parse_destination(args.destination)
+        remote_checked, backend_info, checksum_name, dest_identity = validate_destination(
+            rclone_bin,
+            source_path,
+            dest,
+        )
+        ancestor_ids = frozenset(obj_id for _p, obj_id in dest_identity.remote_ancestor_chain)
+        if remote_checked:
+            print("  Remote registration [OK]")
+            print("  Remote backend allowlist [OK]")
+            print("  Remote path & shortcut check [OK]")
+        else:
+            print("  Local destination [OK]")
+        print(f"  Checksum verification ({checksum_name}) [OK]")
+
+        strict_collisions = (
+            dest.is_remote or backend_info.case_insensitive or backend_info.duplicate_files
+        )
+        dest_known_exists = (
+            dest_identity.remote_target_exists if dest.is_remote else dest_identity.local_existed
+        )
+        dest_objects = inspect_destination_objects(
+            rclone_bin,
+            dest,
+            checksum_name,
+            require_hashes=True,
+            strict_collisions=strict_collisions,
+            ancestor_ids=ancestor_ids,
+            require_drive_ids=dest.is_remote,
+            dest_exists=dest_known_exists,
+        )
+        print("  Destination object & hash check [OK]")
+        print()
+
+        # Select and validate temporary directory parent BEFORE creating anything.
+        safe_temp_parent = select_safe_temp_parent(source_path, dest)
+
+        print("Collecting files... ", end="", flush=True)
+        worktree_files, git_files = collect_source_files(git_bin, source_path)
+        check_path_collisions(
+            [*worktree_files, *git_files],
+            label="source repository",
+            strict=strict_collisions,
+        )
+        print("OK")
+        if args.verbose:
+            print(
+                f"  Worktree files: {len(worktree_files)}, "
+                f".git files: {len(git_files)}"
+            )
+
+        print("Creating snapshot... ", end="", flush=True)
+        snapshot_dir = Path(
+            tempfile.mkdtemp(prefix="git-drive-sync-", dir=str(safe_temp_parent))
+        )
+        os.chmod(snapshot_dir, 0o700)
+        create_snapshot(git_bin, source_path, worktree_files, git_files, snapshot_dir)
+        snapshot_manifest = build_and_verify_snapshot_manifest(
+            rclone_bin,
+            snapshot_dir,
+            checksum_name,
+        )
+        print("OK")
+
+        print("Previewing synchronization...")
+        preview = run_rclone_preview(
+            rclone_bin,
+            snapshot_dir,
+            dest,
+            verbose=args.verbose,
+            existing_dest_files=set(dest_objects.files.keys()),
+        )
+        # Cross-check that preview deletion targets match the pre-preview inventory.
+        unlisted_file_dels = [
+            p for p in preview.deleted_paths if p not in dest_objects.files
+        ]
+        unlisted_dir_dels = [
+            p for p in preview.deleted_dir_paths if p not in dest_objects.dirs
+        ]
+        if unlisted_file_dels or unlisted_dir_dels:
+            raise SyncError(
+                "Error: Destination contents changed during preview generation.\n"
+                "Re-run to obtain a consistent preview. Synchronization aborted.",
+                EXIT_VALIDATION_ERROR,
+            )
+
+        print_preview(preview, verbose=args.verbose)
+        print()
+
+        if args.dry_run:
+            cleaned = cleanup_snapshot(snapshot_dir)
+            snapshot_dir = None
+            if not cleaned:
+                return EXIT_SYNC_ERROR
+            print("Dry run completed. No destination files were modified.")
+            return EXIT_OK
+
+        if preview.has_unrecognized:
+            raise SyncError(
+                "Error: Preview contained unrecognized rclone output; refusing to proceed "
+                "with real synchronization.\nSynchronization aborted.",
+                EXIT_SYNC_ERROR,
+            )
+
+        if not confirm_sync():
+            print("Synchronization cancelled by user.")
+            return EXIT_CANCELLED
+
+        # Re-verify destination identity, mounts/symlinks/hardlinks, and exact inventory after approval.
+        dest = verify_destination_unchanged(rclone_bin, source_path, args.destination, dest_identity)
+        post_approval_objects = inspect_destination_objects(
+            rclone_bin,
+            dest,
+            checksum_name,
+            require_hashes=True,
+            strict_collisions=strict_collisions,
+            ancestor_ids=ancestor_ids,
+            require_drive_ids=dest.is_remote,
+            dest_exists=dest_known_exists,
+        )
+        if post_approval_objects != dest_objects:
+            raise SyncError(
+                "Error: Destination contents changed between preview and approval.\n"
+                "Approval has been invalidated to prevent unapproved overwrites or deletions.\n"
+                "Re-run git-drive-sync to review and approve a fresh preview.\n"
+                "Synchronization aborted.",
+                EXIT_VALIDATION_ERROR,
+            )
+
+        print("Synchronizing...")
+        run_rclone_sync(rclone_bin, snapshot_dir, dest, verbose=args.verbose)
+
+        print("Verifying destination... ", end="", flush=True)
+        verify_post_sync_integrity(
+            rclone_bin,
+            snapshot_dir,
+            dest,
+            checksum_name,
+            snapshot_manifest=snapshot_manifest,
+            ancestor_ids=ancestor_ids,
+        )
+        print("OK")
+
+        cleaned = cleanup_snapshot(snapshot_dir)
+        snapshot_dir = None
+        if not cleaned:
+            print(
+                "Error: Synchronization transferred and verified files, but cleanup "
+                "of the temporary snapshot directory failed.",
+                file=sys.stderr,
+            )
+            return EXIT_SYNC_ERROR
+
+        print("Synchronization completed successfully.")
+        return EXIT_OK
+
+    except KeyboardInterrupt:
+        print("\nSynchronization interrupted by user.", file=sys.stderr)
+        return EXIT_CANCELLED
+    except SyncError as exc:
+        print(str(exc), file=sys.stderr)
+        return exc.exit_code
+    except Exception as exc:  # pragma: no cover - defensive fallback
+        msg = sanitize_error_text(str(exc))
+        print(f"Error: Unexpected failure: {msg}", file=sys.stderr)
+        return EXIT_SYNC_ERROR
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        if snapshot_dir is not None and snapshot_dir.exists():
+            cleanup_snapshot(snapshot_dir)
+
+
+def main() -> int:
+    """Script entry point."""
+    return run_cli()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

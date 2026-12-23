@@ -1,0 +1,15 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Temporary files and local artifacts
+.DS_Store
+*.tmp
+*.log
+*.swp
+*~
+
+# Environment / secret files (safety net)
+.env
+rclone.conf
