@@ -70,7 +70,7 @@ Duration: `13.356s` (exit code `0`, zero failures, zero skips).
 
 - Live Google Drive synchronization, OAuth flow, real Drive API responses for `--drive-show-all-gdocs`, shortcuts, duplicate folders, native Google Workspace documents, empty `.git` directories, and newline filenames.
 - CachyOS / Arch Linux and `fish` shell real-machine verification.
-- GitHub Actions CI execution (workflow file present; not yet run on GitHub).
+- GitHub Actions CI execution (not run during original implementation testing; see the subsequent GitHub Actions verification below).
 - Python 3.10, 3.12, and 3.14 runtime testing in this sandbox (tested on Python 3.11.2).
 - Network drop, out-of-space, FIFO-swap race, and `SIGKILL` interruption tests.
 
@@ -101,7 +101,57 @@ Environment: CachyOS, Linux x86_64, fish, rclone v1.76.1; full-visibility Google
 | Real Android repository | After a prior manual upload, 78 destination-only files and 36 directories identified and removed; post-sync dry-run zero changes |
 | Source contents | SHA-256 lists matched before and after the tested syncs; this is not a full filesystem-metadata comparison |
 
-The reported basic live sync and restoration tests passed. Live shortcut/duplicate/native Workspace-object rejection, Trash readback, concurrent external modifications, disconnection during real transfers, and all possible filename/permission cases were not established by the supplied logs. The full AI-provider compatibility and GitHub Actions run are not guaranteed. See the README for verification on each user's environment.
+The reported basic live sync and restoration tests passed. Live shortcut/duplicate/native Workspace-object rejection, Trash readback, concurrent external modifications, disconnection during real transfers, and all possible filename/permission cases were not established by the supplied logs. Compatibility with every cloud AI provider and its access environment remains unverified. See the README for verification on each user's environment.
+
+## Final Release Package Audit (2026-12-23 JST)
+
+An independent audit by OpenAI ChatGPT used the publication-preparation package `git-drive-sync-v0.1.0-release.zip`, containing the Review 5 implementation. The package predates the GitHub Actions workflow update and subsequent documentation changes; its checksum does not identify a later GitHub release or tag.
+
+- Package size: 83,385 bytes.
+- SHA-256: `4458adbab38861ed100837739959937d95cbbd3bf8a90da77834db58e41dab21`.
+- Environment: Debian 13.7, Python 3.12.16, Git 2.56.1, rclone v1.60.1-DEV; non-root.
+- Automated test suite: **64/64 passed**, 0 failures, 0 skips, 14.564 seconds (exit code `0`).
+- Package and Git checks: all 15 intended files accounted for; executable mode `100755` preserved through an isolated Git commit and clone; `git-drive-sync --version` reported `0.1.0`.
+
+Additional interactive smoke tests used real Git and rclone with disposable local directories:
+
+| Check | Result |
+| --- | --- |
+| Dry-run | PASS; destination not created |
+| Non-interactive approval attempt | PASS; refused with exit code `130` |
+| Interactive default-No cancellation | PASS; exit code `130`, destination not created |
+| Interactive approval | PASS; synchronization completed, ignored file excluded |
+| Repository restoration | PASS; `git fsck --full` succeeded; status, log, unstaged diff, staged diff and index listing matched the source |
+| Destination drift and deletion | PASS; same-size modified content corrected and destination-only file removed |
+| Source preservation | PASS; regular-file hashes and modes matched before and after tested operations |
+| Final dry-run | PASS; zero planned changes |
+
+These are additional local tests, not a repeat of the real Google Drive acceptance tests or proof of atomic synchronization.
+
+## GitHub Actions Verification (2026-12-23 JST)
+
+The maintainer pushed the initial implementation to `hatomania/git-drive-sync` on the `main` branch. The CI workflow (`.github/workflows/ci.yml`) installs Git and rclone and runs `python -m unittest discover -s tests -v` on Ubuntu with a three-version Python matrix.
+
+| CI run | Commit | Duration | Result | Annotations |
+| --- | --- | ---: | --- | --- |
+| [#1](https://github.com/hatomania/git-drive-sync/actions/runs/51246822556) | `5a92d34` — `feat: add initial git-drive-sync implementation` | 40 s | Success; all three jobs passed | 3 Node.js 20 deprecation warnings |
+| [#2](https://github.com/hatomania/git-drive-sync/actions/runs/51248621192) | `2dbd3c4` — `ci: update GitHub Actions for Node.js 24` | 58 s | Success; all three jobs passed | No warning annotations visible in the run summary |
+
+### Python compatibility matrix (CI run #2)
+
+| Runner | Python | Result |
+| --- | --- | --- |
+| Ubuntu | 3.10 | PASS |
+| Ubuntu | 3.12 | PASS |
+| Ubuntu | 3.14 | PASS |
+
+The CI-only update replaced `actions/checkout@v4` with `actions/checkout@v7` and `actions/setup-python@v5` with `actions/setup-python@v7`. The second run succeeded after the update, and the earlier deprecation warnings were no longer shown in the supplied summary. No application changes were included in the supplied workflow diff.
+
+Evidence: maintainer-supplied GitHub Actions screenshots and Git terminal output. Individual test logs, exact counts and skips per CI job were not independently inspected; the matrix records job-level success, not 192 independently verified passing tests. The CI workflow does not establish live Google Drive compatibility.
+
+### GitHub repository presentation checks
+
+The maintainer confirmed that the English README renders, the Japanese README link works, Mermaid architecture diagrams render in both languages, GitHub recognizes the MIT license, and the CI badge displays `passing`. These checks concern repository presentation, not additional runtime tests.
 
 ## Pre-Publish Checklist
 
@@ -111,4 +161,7 @@ The reported basic live sync and restoration tests passed. Live shortcut/duplica
 - [x] Complete basic real-machine sync and restore tests on CachyOS (see results above).
 - [ ] Complete remaining live Drive-specific safety checks, including Trash readback and rejected object types, in disposable test folders.
 - [ ] Maintainer final review for secrets and private information before publishing.
-- [ ] Run GitHub Actions CI after pushing the repository and before publishing a release.
+- [x] Complete final release package audit (see results above).
+- [x] Run GitHub Actions CI successfully after pushing the repository (both runs recorded above).
+- [x] Verify README presentation, Mermaid diagrams, license recognition and CI badge on GitHub.
+- [ ] Confirm CI succeeds on the final release revision before publishing a release.

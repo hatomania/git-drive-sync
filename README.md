@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/hatomania/git-drive-sync/actions/workflows/ci.yml/badge.svg)](https://github.com/hatomania/git-drive-sync/actions/workflows/ci.yml)
 
-GitHub Actions CI will run after publication. See [TEST_REPORT.md](TEST_REPORT.md) for pre-release test results.
+See [TEST_REPORT.md](TEST_REPORT.md) for pre-release test results.
 
 **Bridge your local Git repository and cloud-based AI assistants.**
 

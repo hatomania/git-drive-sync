@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/hatomania/git-drive-sync/actions/workflows/ci.yml/badge.svg)](https://github.com/hatomania/git-drive-sync/actions/workflows/ci.yml)
 
-GitHub ActionsのCIは公開後に実行されます。公開前のテスト実績は [TEST_REPORT.md](TEST_REPORT.md) を参照してください。
+テスト実績は [TEST_REPORT.md](TEST_REPORT.md) を参照してください。
 
 **ローカルGitリポジトリとクラウドAIアシスタントを橋渡しする。**
 
